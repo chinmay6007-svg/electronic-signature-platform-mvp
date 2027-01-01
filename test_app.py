@@ -36,3 +36,34 @@ def test_isolation_and_bad_upload(tmp_path):
     assert other.get("/doc/1").status_code == 404 and other.get("/file/1/original").status_code == 404
     assert "Not a readable" in post(o, "/upload", title="bad", pdf=(io.BytesIO(b"hello"), "a.pdf")).text
     assert o.post("/logout").status_code == 400
+
+def test_roles_and_admin(tmp_path, monkeypatch):
+    monkeypatch.setenv("ADMIN_IDS", "1")
+    app, o, _ = start(tmp_path, "parallel")
+    post(o, "/org", action="add", email="v@x.com", password="long-password-2", role="viewer")
+    v = app.test_client(); post(v, "/", action="login", email="v@x.com", password="long-password-2")
+    assert v.get("/doc/1").status_code == 200 and v.get("/admin").status_code == 403
+    assert post(v, "/doc/1", action="cancel").status_code == 403
+    assert post(v, "/org", action="rename", name="x").status_code == 403
+    assert o.get("/admin").status_code == 200
+    post(o, "/org", action="remove", uid="2"); assert v.get("/doc/1").status_code == 403
+
+def test_template_cancel_expiry(tmp_path, monkeypatch):
+    app, o, t = start(tmp_path, "sequential")
+    r = post(o, "/template", template="nda", recipient="A", organization="B", date="2027-01-01", title="T", reference="R1")
+    assert "template_populated" in r.text
+    import time; later = time.time() + 86400 * 4
+    monkeypatch.setattr(time, "time", lambda: later)
+    assert "expired" in o.get("/doc/1").text and app.test_client().get(f"/s/{t[0]}").status_code == 404
+    post(o, "/doc/1", action="cancel"); assert "cancelled" in o.get("/doc/1").text
+
+def test_decline_partial_drawn(tmp_path):
+    import base64
+    from PIL import Image
+    app, o, t = start(tmp_path, "parallel")
+    b = io.BytesIO(); Image.new("RGBA", (30, 10), "black").save(b, "PNG")
+    a = app.test_client(); post(a, f"/s/{t[0]}")
+    post(a, "/sign", kind="drawn", drawn="data:image/png;base64," + base64.b64encode(b.getvalue()).decode(), consent="1")
+    assert "partially_signed" in o.get("/doc/1").text
+    c = app.test_client(); post(c, f"/s/{t[1]}"); post(c, "/sign", action="decline")
+    assert "declined" in o.get("/doc/1").text

@@ -1,5 +1,5 @@
 """E-signature MVP core: accounts, PDF upload, signing, audit, certificate."""
-import base64, hashlib, hmac, io, json, os, secrets, sqlite3, time, uuid
+import textwrap, base64, hashlib, hmac, io, json, os, secrets, sqlite3, time, uuid
 from pathlib import Path
 from flask import Flask, abort, flash, g, redirect, render_template, request, send_file, session
 from pypdf import PdfReader, PdfWriter
@@ -14,6 +14,12 @@ create table if not exists docs(id integer primary key,org_id int not null,title
 create table if not exists recipients(id integer primary key,doc_id int not null,name text,email text,pos int,status text default 'pending',token text,expires real,sig blob,kind text,signed real);
 create table if not exists audit(id integer primary key,org_id int,doc_id int,actor text,event text,ts real,doc_sha text,prev text,hash text);
 """
+OPEN = ("pending", "partially_signed")
+TEMPLATES = {
+ "nda": ("Non-Disclosure Agreement", "{organization} and {recipient} agree on {date} to keep confidential all information shared under {title}, reference {reference}."),
+ "service": ("Service Agreement", "{organization} will provide the services described in {title} to {recipient}, effective {date}. Contract reference: {reference}."),
+}
+FIELDS = ("recipient", "organization", "date", "title", "reference")
 sha = lambda b: hashlib.sha256(b).hexdigest()
 
 def create_app(data="instance", secret=None, dev=None):
@@ -57,9 +63,15 @@ def create_app(data="instance", secret=None, dev=None):
         session.setdefault("csrf", secrets.token_hex(16))
         if request.method == "POST" and not hmac.compare_digest(request.form.get("csrf", "").encode(), session["csrf"].encode()):
             abort(400)
+    def expire():
+        for d in q("select * from docs d where status in (?,?) and exists(select 1 from recipients where doc_id=d.id and status='pending' and expires<?)"
+                   " and not exists(select 1 from recipients where doc_id=d.id and status='pending' and expires>=?)", *OPEN, time.time(), time.time()).fetchall():
+            if q("update docs set status='expired' where id=? and status=?", d["id"], d["status"]).rowcount: log(d, "system", "expired")
+    @app.before_request
+    def sweep(): expire()
     def user(write=False):
         u = q("select * from users where id=?", session.get("uid")).fetchone()
-        if not u or (write and u["role"] != "owner"): abort(403)
+        if not u or not u["org_id"] or (write and u["role"] != "owner"): abort(403)
         return u
     def own(doc_id, write=False):
         u = user(write)
@@ -82,8 +94,11 @@ def create_app(data="instance", secret=None, dev=None):
             else: flash("Invalid email or password.")
             return redirect("/")
         if not session.get("uid"): return page("login")
+        if not q("select 1 from users where id=? and org_id!=0", session["uid"]).fetchone(): session.clear(); return redirect("/")
         u = user()
-        return page("dash", u=u, docs=q("select * from docs where org_id=? order by id desc", u["org_id"]).fetchall(),
+        return page("dash", templates=TEMPLATES, fields=FIELDS, u=u,
+                    org=q("select name from orgs where id=?", u["org_id"]).fetchone()[0],
+                    members=q("select * from users where org_id=?", u["org_id"]).fetchall(), docs=q("select * from docs where org_id=? order by id desc", u["org_id"]).fetchall(),
                     stats=q("select status,count(*) n from docs where org_id=? group by status", u["org_id"]).fetchall())
 
     @app.post("/logout")
@@ -95,9 +110,43 @@ def create_app(data="instance", secret=None, dev=None):
         try:
             r = PdfReader(io.BytesIO(raw)); assert raw.startswith(b"%PDF-") and not r.is_encrypted and len(r.pages)
         except Exception: flash("Not a readable, unencrypted PDF."); return redirect("/")
+        return save(u, request.form["title"], raw, "document_uploaded")
+
+    def save(u, title, raw, event):
         path = root / f"{uuid.uuid4().hex}.pdf"; path.write_bytes(raw)
-        i = q("insert into docs(org_id,title,path,sha,mode) values(?,?,?,?,'sequential')", u["org_id"], request.form["title"][:100], str(path), sha(raw)).lastrowid
-        log(own(i)[0], u["email"], "document_uploaded"); return redirect(f"/doc/{i}")
+        i = q("insert into docs(org_id,title,path,sha,mode) values(?,?,?,?,'sequential')", u["org_id"], title[:100], str(path), sha(raw)).lastrowid
+        log(own(i)[0], u["email"], event); return redirect(f"/doc/{i}")
+
+    @app.post("/template")
+    def template():
+        u = user(True); f = request.form; t = TEMPLATES.get(f.get("template")) or abort(404)
+        values = {k: f.get(k, "").strip()[:100] for k in FIELDS}
+        try: assert all(values.values()); "".join(values.values()).encode("latin-1")
+        except Exception: flash("Fill every field using Latin characters."); return redirect("/")
+        return save(u, values["title"], stamp([t[0], ""] + textwrap.wrap(t[1].format(**values), 85)).stream.getvalue(), "template_populated")
+
+    @app.post("/org")
+    def org():
+        u = user(True); f = request.form; action = f.get("action")
+        if action == "rename" and f.get("name", "").strip():
+            q("update orgs set name=? where id=?", f["name"].strip()[:100], u["org_id"])
+        elif action == "remove":
+            if f.get("uid") != str(u["id"]):
+                q("update users set org_id=0,pw='' where id=? and org_id=?", f.get("uid"), u["org_id"])
+        elif action == "add":
+            email, pw, role = f.get("email", "").strip().lower(), f.get("password", ""), f.get("role")
+            old = q("select * from users where email=?", email).fetchone()
+            if "@" not in email or len(pw) < 10 or role not in ("owner", "viewer") or (old and old["org_id"]):
+                flash("Use an unused email, a 10+ character password and a valid role.")
+            elif old: q("update users set org_id=?,role=?,pw=? where id=?", u["org_id"], role, generate_password_hash(pw), old["id"])
+            else: q("insert into users(email,pw,org_id,role) values(?,?,?,?)", email, generate_password_hash(pw), u["org_id"], role)
+        return redirect("/")
+
+    @app.get("/admin")
+    def admin():
+        if str(user()["id"]) not in os.getenv("ADMIN_IDS", "").split(","): abort(403)
+        return page("admin", orgs=q("select o.name,(select count(*) from users where org_id=o.id) users,(select count(*) from docs where org_id=o.id) docs from orgs o").fetchall(),
+                    stats=q("select status,count(*) n from docs group by status").fetchall())
 
     def invite(d, r, actor):
         t = secrets.token_urlsafe(32)
@@ -110,9 +159,15 @@ def create_app(data="instance", secret=None, dev=None):
         d, u = own(i, request.method == "POST")
         if request.method == "POST":
             rid = request.form.get("rid")
-            if rid:
+            if request.form.get("action") == "cancel":
+                if q("update docs set status='cancelled' where id=? and status in ('draft','pending','partially_signed','expired')", i).rowcount:
+                    q("update recipients set token=null where doc_id=?", i); log(d, u["email"], "cancelled")
+            elif rid and d["status"] in (*OPEN, "expired"):
                 r = q("select * from recipients where id=? and doc_id=? and status='pending'", rid, i).fetchone() or abort(404)
-                invite(d, r, u["email"])
+                if d["status"] == "expired":
+                    done = q("select 1 from recipients where doc_id=? and status='signed'", i).fetchone()
+                    q("update docs set status=? where id=?", OPEN[bool(done)], i)
+                log(d, u["email"], f"reminder:{r['email']}"); invite(d, r, u["email"])
             elif d["status"] == "draft":
                 people = [[p.strip() for p in line.split(",", 1)] for line in request.form["people"].splitlines() if "," in line]
                 if not people: flash("Add one 'Name, email' per line."); return redirect(request.path)
@@ -173,7 +228,7 @@ def create_app(data="instance", secret=None, dev=None):
     def sign():
         r = q("select * from recipients where id=?", session.get("rid")).fetchone() or abort(403)
         d = q("select * from docs where id=?", r["doc_id"]).fetchone()
-        if r["status"] != "pending" or d["status"] != "pending" or r["expires"] < time.time(): return page("done", status=r["status"])
+        if r["status"] != "pending" or d["status"] not in OPEN or r["expires"] < time.time(): return page("done", status=r["status"])
         if d["mode"] == "sequential" and q("select 1 from recipients where doc_id=? and pos<? and status!='signed'", d["id"], r["pos"]).fetchone(): abort(403)
         if request.method == "GET": return page("sign", d=d, r=r)
         f = request.form
@@ -192,6 +247,8 @@ def create_app(data="instance", secret=None, dev=None):
             log(d, r["email"], f"signed:{kind}")
             nxt = q("select * from recipients where doc_id=? and status='pending' order by pos", d["id"]).fetchone()
             if not nxt: finish(d)
+            else: q("update docs set status='partially_signed' where id=?", d["id"])
+            if not nxt: pass
             elif d["mode"] == "sequential":
                 log(d, "system", f"next_signer:{nxt['email']}")  # owner issues the link
         return redirect("/sign")
