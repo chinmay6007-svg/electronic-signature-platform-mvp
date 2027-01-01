@@ -1,25 +1,121 @@
-# electronic-signature-platform-mvp
-Core of a web-based e-signature MVP (SOW 000123). Not production ready.
+# SignDesk — Electronic Signature Platform MVP
 
-## Run
-    pip install -r requirements.txt
-    DEV_MODE=1 python app.py      # http://127.0.0.1:5000
-    python -m pytest -q
-Production also needs DATABASE_URL, REDIS_URL, DATA_KEY and PUBLIC_BASE_URL.
+SignDesk V7 is a Flask-based electronic-signature MVP supporting document upload, recipient signing workflows, PDF form filling, audit logging and completion certificates.
 
-## Architecture
-Flask -> PostgreSQL (SQLite for local development), Redis for rate limits, encrypted PDFs on disk. Schema: `models.py`, migrations: `migrations/`.
+**Status:** Implemented MVP for repository-based technical review. Full production deployment and independent security certification remain outstanding.
 
-## Status
-See docs/REQUIREMENTS_TRACEABILITY.md. Not production ready.
+## Features
+
+- Owner and viewer roles.
+- Sequential and parallel recipient signing.
+- Typed and drawn signatures.
+- Coordinate-based signature placement.
+- Document templates and PDF form filling.
+- Document decline, cancellation and expiry.
+- Completion certificates and audit logging.
+- REST API subset.
+- AES-256-GCM encryption for newly stored PDF objects.
+- PostgreSQL, Redis and Cloudflare R2 production integrations.
+
+## Technology Stack
+
+| Component | Technology |
+|---|---|
+| Backend | Python, Flask |
+| Frontend | Jinja2, HTML, CSS, JavaScript |
+| Database | PostgreSQL; SQLite for local development |
+| Migrations | Alembic |
+| Database access | SQLAlchemy |
+| Rate limiting | Redis |
+| Object storage | Cloudflare R2 |
+| Object encryption | AES-256-GCM |
+| Audit integrity | HMAC-SHA256 hash chain |
+| Application server | Gunicorn |
+| Containers | Docker, Docker Compose |
+| CI | GitHub Actions |
+| Testing | pytest |
+
+## Project Structure
+
+- `app.py` — Flask application and routes.
+- `models.py` — database models.
+- `migrations/` — Alembic migrations.
+- `templates/` — HTML templates.
+- `static/` — frontend assets.
+- `test_app.py` — application tests.
+- `tests_integration.py` — integration tests.
+- `docs/` — engineering and architecture documentation.
+- `Dockerfile` — container build.
+- `docker-compose.yml` — application, PostgreSQL and Redis configuration.
+
+## Local Development
+
+Install dependencies:
+
+```bash
+pip install -r requirements.txt
+
+Start the application with `DEV_MODE=1 python app.py`.
+
+Open `http://127.0.0.1:5000` in your browser.
+
+Run automated tests with `python -m pytest -q`.
+
+## Production Configuration
+
+Production requires `SECRET_KEY`, `PUBLIC_BASE_URL`, `DATABASE_URL`, `REDIS_URL`, `DATA_KEY`, `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` and `R2_BUCKET`.
+
+Use `.env.example` as a reference. Never commit `.env` or expose production credentials.
+
+See `docs/DEPLOYMENT_GUIDE.md` for deployment instructions.
 
 ## REST API
-Create a key on the dashboard, send `Authorization: Bearer <key>`.
-- `GET /api/v1/documents?page=1`, `POST` same path (multipart `title`, `pdf`)
-- `GET /api/v1/documents/<id>`
-- `POST /api/v1/documents/<id>/send` with `{"mode":"parallel","recipients":[{"name":"A","email":"a@x.com"}]}`
-- `POST /api/v1/documents/<id>/cancel`
 
-Docker and CI have not been run. Production settings: docs/DEPLOYMENT_GUIDE.md.
+Authenticate using `Authorization: Bearer <key>`.
 
-Signature boxes can be placed by page and coordinates after sending. Visual signatures only, not cryptographic.
+| Method | Endpoint | Purpose |
+|---|---|---|
+| GET | `/api/v1/documents?page=1` | List documents |
+| POST | `/api/v1/documents` | Upload a PDF |
+| GET | `/api/v1/documents/<id>` | Retrieve document details |
+| POST | `/api/v1/documents/<id>/send` | Send for signing |
+| POST | `/api/v1/documents/<id>/cancel` | Cancel a document |
+
+The upload endpoint accepts multipart fields `title` and `pdf`.
+
+## Testing and CI
+
+Latest recorded verification:
+- 14 local pytest tests passed.
+- GitHub Actions SQLite test suite passed.
+- GitHub Actions PostgreSQL 16 test suite passed.
+- Docker image build passed in GitHub Actions.
+- Application compilation checks passed.
+
+Docker is not installed in the Termux environment. The image build was verified in CI; a complete production deployment has not been verified.
+
+## Engineering Documentation
+
+See the `docs/` directory:
+
+- `SYSTEM_ARCHITECTURE.md`
+- `ARCHITECTURE_DIAGRAMS.md`
+- `DATABASE_DESIGN.md`
+- `SECURITY_DESIGN.md`
+- `API_DOCUMENTATION.md`
+- `DEPLOYMENT_GUIDE.md`
+- `TESTING_STRATEGY.md`
+- `REQUIREMENTS_TRACEABILITY.md`
+- `PROJECT_STATUS.md`
+- `FINAL_ENGINEERING_REPORT.md`
+
+## Known Limitations
+
+- Email delivery is mocked; signing links are displayed on screen.
+- Full recipient account management is not implemented.
+- SMS OTP, Aadhaar eSign provider integration and webhooks are not implemented.
+- Automatic reminders, billing, subscriptions and analytics are not implemented.
+- Automatic PDF signature-field detection is not implemented.
+- Full production deployment, disaster recovery and independent penetration testing remain outstanding.
+
+Visual signatures are not equivalent to certificate-backed cryptographic digital signatures.

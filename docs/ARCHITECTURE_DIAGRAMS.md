@@ -1,20 +1,18 @@
-# Architecture Diagrams
+# Architecture Diagrams — V7
+
+## 1. High-Level System Architecture
 
 ```mermaid
-flowchart LR
- Browser-->Flask
- APIClient-->Flask
- Flask-->SQLite
- Flask-->Files[PDF files]
- Flask-->Anchor[anchors.log]
+flowchart TB
+    U[User / Recipient] --> APP[Flask Application]
+    APP --> UI[Jinja2 Interface]
+    APP --> API[REST API]
+    APP --> DB[(PostgreSQL)]
+    APP --> REDIS[(Redis)]
+    APP --> ENC[AES-256-GCM Encryption]
+    ENC --> R2[(Cloudflare R2)]
+    APP --> AUDIT[Audit Integrity Layer]
+    AUDIT --> DB
+    AUDIT --> R2
+
 ```
-```mermaid
-sequenceDiagram
- Owner->>App: create request
- App-->>Owner: signing link
- Owner->>Recipient: shares link manually
- Recipient->>App: open, then sign or decline
- App->>App: audit; certificate when all signed
-```
-API flow: client -> bearer key check -> organization-scoped query -> JSON.
-Webhooks and Aadhaar eSign: not implemented, so there is no flow to draw.
