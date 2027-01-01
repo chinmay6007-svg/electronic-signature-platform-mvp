@@ -1,0 +1,287 @@
+openapi: 3.1.0
+
+info:
+  title: SignDesk V7 API
+  version: 1.0.0
+  description: |
+    REST API for uploading, managing and sending PDF documents
+    for electronic signing.
+
+    Authentication uses an organization-scoped API key.
+    Signing links are valid for three days.
+
+servers:
+  - url: https://your-domain.example
+    description: Replace with the deployed application URL.
+
+security:
+  - BearerAuth: []
+
+tags:
+  - name: Documents
+  - name: System
+
+paths:
+  /api/v1/documents:
+    get:
+      tags: [Documents]
+      summary: List documents
+      description: Returns up to 20 documents per page.
+      parameters:
+        - name: page
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+      responses:
+        "200":
+          description: Document list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Document"
+                  page:
+                    type: integer
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+    post:
+      tags: [Documents]
+      summary: Upload a PDF document
+      description: Uploads a readable, unencrypted PDF as a draft.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [pdf, title]
+              properties:
+                pdf:
+                  type: string
+                  format: binary
+                  description: PDF file.
+                title:
+                  type: string
+                  maxLength: 100
+      responses:
+        "201":
+          description: Document created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: "#/components/schemas/Document"
+        "400":
+          description: Missing title or invalid, encrypted or unreadable PDF.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/documents/{id}:
+    parameters:
+      - $ref: "#/components/parameters/DocumentId"
+    get:
+      tags: [Documents]
+      summary: Get a document
+      responses:
+        "200":
+          description: Document and recipient information
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    allOf:
+                      - $ref: "#/components/schemas/Document"
+                      - type: object
+                        properties:
+                          recipients:
+                            type: array
+                            items:
+                              $ref: "#/components/schemas/Recipient"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Document not found in the authenticated organization.
+
+  /api/v1/documents/{id}/send:
+    parameters:
+      - $ref: "#/components/parameters/DocumentId"
+    post:
+      tags: [Documents]
+      summary: Send a document for signing
+      description: |
+        Creates signing invitations for 1 to 20 recipients.
+        Sequential mode initially issues a link to the first recipient.
+        Parallel mode issues links to all recipients.
+        Signing links expire after three days.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [recipients]
+              properties:
+                mode:
+                  type: string
+                  enum: [sequential, parallel]
+                  default: sequential
+                recipients:
+                  type: array
+                  minItems: 1
+                  maxItems: 20
+                  items:
+                    $ref: "#/components/schemas/RecipientInput"
+      responses:
+        "200":
+          description: Signing invitations created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      signing_links:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/SigningLink"
+        "400":
+          description: Invalid recipients or signing mode.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Document not found.
+        "409":
+          description: Document is not a draft.
+
+  /api/v1/documents/{id}/cancel:
+    parameters:
+      - $ref: "#/components/parameters/DocumentId"
+    post:
+      tags: [Documents]
+      summary: Cancel a document
+      description: Cancels an eligible document and invalidates recipient tokens.
+      responses:
+        "200":
+          description: Document cancelled
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      id:
+                        type: integer
+                      status:
+                        type: string
+                        const: cancelled
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Document not found.
+        "409":
+          description: Document cannot be cancelled in its current state.
+
+  /health:
+    get:
+      tags: [System]
+      summary: Application health check
+      security: []
+      responses:
+        "200":
+          description: Application health response.
+
+  /ready:
+    get:
+      tags: [System]
+      summary: Application readiness check
+      description: Checks database connectivity and Redis when configured.
+      security: []
+      responses:
+        "200":
+          description: Dependencies are ready.
+        "503":
+          description: A dependency is unavailable.
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: API key
+
+  parameters:
+    DocumentId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: integer
+        minimum: 1
+
+  schemas:
+    Document:
+      type: object
+      properties:
+        id:
+          type: integer
+        title:
+          type: string
+        status:
+          type: string
+        mode:
+          type: string
+        sha:
+          type: string
+
+    RecipientInput:
+      type: object
+      required: [name, email]
+      properties:
+        name:
+          type: string
+          maxLength: 80
+        email:
+          type: string
+          format: email
+
+    Recipient:
+      type: object
+      properties:
+        name:
+          type: string
+        email:
+          type: string
+        status:
+          type: string
+        pos:
+          type: integer
+
+    SigningLink:
+      type: object
+      properties:
+        email:
+          type: string
+          format: email
+        url:
+          type: string
+          format: uri
+
+  responses:
+    Unauthorized:
+      description: Missing, invalid or revoked API key.
