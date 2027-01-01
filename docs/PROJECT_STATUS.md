@@ -35,7 +35,7 @@ SignDesk is a Flask-based electronic-signature platform MVP.
 
 ## 4. Latest Verification
 
-- Local pytest suite: 18 tests passed.
+- Local pytest suite: 26 tests passed.
 - Webhook management, event queuing and delivery tests included.
 - Webhook HMAC-SHA256 signature verification tested.
 - Webhook private-IP rejection tested.

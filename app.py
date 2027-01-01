@@ -35,6 +35,12 @@ TEMPLATES = {
 FIELDS = ("recipient", "organization", "date", "title", "reference")
 sha = lambda b: hashlib.sha256(b).hexdigest()
 
+def valid_people(people):
+    """1-20 signers, each with a name, a well-formed email and no repeats."""
+    emails = [e.lower() for _, e in people]
+    return (0 < len(people) <= 20 and len(set(emails)) == len(emails)
+            and all(n and re.fullmatch(r"[^@\s,]+@[^@\s,]+\.[^@\s,]+", e) for n, e in people))
+
 from mailer import send_link
 from flask import has_request_context
 
@@ -461,8 +467,8 @@ def create_app(data="instance", secret=None, dev=None, redis_client=None, databa
         try:
             people = [(p["name"].strip(), p["email"].strip()) for p in body["recipients"]]
             mode = body.get("mode", "sequential")
-            assert 0 < len(people) <= 20 and all(n and "@" in e for n, e in people) and mode in ("sequential", "parallel")
-        except Exception: abort(400, "recipients [{name,email}] (1-20) and a valid mode are required")
+            assert valid_people(people) and mode in ("sequential", "parallel")
+        except Exception: abort(400, "recipients [{name,email}] (1-20, unique valid emails) and a valid mode are required")
         if d["status"] != "draft": abort(409, "document is not a draft")
         return {"data": {"signing_links": send(d, people, mode, "api")}}
 
@@ -771,8 +777,9 @@ def create_app(data="instance", secret=None, dev=None, redis_client=None, databa
                     q("update docs set status=? where id=?", OPEN[bool(done)], i)
                 log(d, u["email"], f"reminder:{r['email']}"); invite(d, r, u["email"])
             elif d["status"] == "draft":
-                people = [[p.strip() for p in line.split(",", 1)] for line in request.form["people"].splitlines() if "," in line]
-                if not people: flash("Add one 'Name, email' per line."); return redirect(request.path)
+                people = [[p.strip() for p in line.split(",", 1)] for line in request.form["people"].splitlines() if line.strip()]
+                if not all(len(p) == 2 for p in people) or not valid_people(people):
+                    flash("Add 1-20 signers, one 'Name, email' per line, with valid and different emails."); return redirect(request.path)
                 mode = "parallel" if request.form.get("mode") == "parallel" else "sequential"
                 send(d, people, mode, u["email"])
             return redirect(request.path)
@@ -833,8 +840,9 @@ def create_app(data="instance", secret=None, dev=None, redis_client=None, databa
     def download(i, kind):
         if session.get("rid"):
             r = q("select * from recipients where id=?", session["rid"]).fetchone()
-            if not r or r["doc_id"] != i or kind != "original": abort(403)
+            if not r or r["doc_id"] != i or kind not in ("original", "signed"): abort(403)
             d = q("select * from docs where id=?", i).fetchone(); who = r["email"]
+            if kind == "signed" and (r["status"] != "signed" or d["status"] != "completed"): abort(403)
         else: d, u = own(i); who = u["email"]
         ext = {"original": "", "signed": ".signed", "certificate": ".cert"}.get(kind)
         if ext is None or not exists(d["path"] + ext): abort(404)
@@ -843,7 +851,10 @@ def create_app(data="instance", secret=None, dev=None, redis_client=None, databa
 
     @app.route("/s/<token>", methods=["GET", "POST"])
     def magic(token):
-        r = q("select * from recipients where token=? and expires>? and status='pending'", sha(token.encode()), time.time()).fetchone() or abort(404)
+        r = q("select * from recipients where token=? and expires>? and status='pending'", sha(token.encode()), time.time()).fetchone()
+        if not r:  # used link reached with Back: show this signer their status
+            if session.get("rid"): return redirect("/sign")
+            abort(404)
         if request.method == "GET": return page("confirm")
         if not q("update recipients set token=null where id=? and token=?", r["id"], r["token"]).rowcount: abort(404)
         session.clear(); session["rid"] = r["id"]; return redirect("/sign")
@@ -855,7 +866,7 @@ def create_app(data="instance", secret=None, dev=None, redis_client=None, databa
     def do_sign():
         r = q("select * from recipients where id=?", session.get("rid")).fetchone() or abort(403)
         d = q("select * from docs where id=?", r["doc_id"]).fetchone()
-        if r["status"] != "pending" or d["status"] not in OPEN or r["expires"] < time.time(): return page("done", status=r["status"])
+        if r["status"] != "pending" or d["status"] not in OPEN or r["expires"] < time.time(): return page("done", r=r, d=d, at=r["signed"] and time.strftime("%d %b %Y, %H:%M UTC", time.gmtime(r["signed"])))
         if d["mode"] == "sequential" and q("select 1 from recipients where doc_id=? and pos<? and status!='signed'", d["id"], r["pos"]).fetchone(): abort(403)
         if demo and session.get("otp_ok") != r["id"]:
             if request.method == "POST" and request.form.get("otp"):

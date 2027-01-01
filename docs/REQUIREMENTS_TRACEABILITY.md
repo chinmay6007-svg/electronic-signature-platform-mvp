@@ -15,7 +15,7 @@ This document records implementation status and the scope of verification for th
 | Cloudflare R2 storage | Integration implemented; live production credentials, access policies and recovery require verification. |
 | External audit checkpoints | R2 checkpoint support implemented. Database and checkpoint writes are separate, non-atomic operations. Integrity mismatches fail closed. |
 | Key rotation, automatic encryption of old files and field-level encryption | Not implemented as automated capabilities. |
-| Celery and scheduled reminders | Not implemented. |
+| Scheduled reminders | CLI and Compose scheduler; needs SMTP, not verified live. |
 | Recipient accounts, invitations, suspension, email verification, password reset and full administration | Not implemented as a complete account-management feature set. |
 | Coordinate-based signature placement | Implemented. Automatic field detection and rotated-page handling are not implemented. |
 | Webhooks | Implemented: endpoint management, encrypted secrets, event queueing, HMAC-SHA256 signatures, HTTPS delivery, retry handling and delivery leases. Automated tests cover management, queueing, private-IP rejection and successful delivery. Queue insertion is not atomic with audit logging; delivery is at-least-once. |

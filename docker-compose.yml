@@ -12,6 +12,16 @@ services:
     depends_on:
       db: {condition: service_healthy}
       redis: {condition: service_healthy}
+  scheduler:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://sd:${POSTGRES_PASSWORD:?set in .env}@db:5432/sd
+      REDIS_URL: redis://redis:6379/0
+    command: sh -c "while true; do flask --app app:create_app send-reminders; flask --app app:create_app deliver-webhooks; sleep 60; done"
+    volumes: ["data:/app/instance"]
+    depends_on: [web]
   db:
     image: postgres:16-alpine
     restart: unless-stopped

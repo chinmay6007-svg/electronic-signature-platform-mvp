@@ -21,7 +21,9 @@
 {% elif view=='admin' %}<section>{% for s in stats %}<b>{{s.n}}</b> {{s.status}} · {% endfor %}</section>{% for o in orgs %}<section>{{o.name}}: {{o.users}} users, {{o.docs}} documents</section>{% endfor %}
 {% elif view=='confirm' %}<section><form method=post>{{t}}<button>Open document</button></form></section>
 {% elif view=='otp' %}<section><form method=post>{{t}}<p>DEMO OTP: no SMS is sent. Read the code in the server log.</p><input name=otp inputmode=numeric maxlength=6 required><button>Verify</button></form></section>
-{% elif view=='done' %}<section>Your status: {{status}}. Nothing more to do here.</section>
+{% elif view=='done' %}<section>{% if r.status=='signed' %}<h3>Signature received</h3><p>Name: {{r.name}}<br>Document: {{d.title}}<br>Signed: {{at}}</p>
+{% if d.status=='completed' %}<a href=/file/{{d.id}}/signed>Download signed PDF</a>{% else %}<p>Document status: {{d.status}}. The signed copy is available once everyone has signed.</p><a href=/sign>Refresh</a>{% endif %}
+{% else %}Your status: {{r.status}}. Nothing more to do here.{% endif %}</section>
 {% else %}<section><h3>{{d.title}}</h3><a href=/file/{{d.id}}/original>Download and review the PDF</a></section>
 <section><form method=post id=f>{{t}}<select name=kind><option>typed<option>drawn{% if demo %}<option value=mock>MOCK eSign (demo, not Aadhaar){% endif %}</select><input name=typed placeholder="Type your name" class=sig><canvas id=c width=300 height=100></canvas><input type=hidden name=drawn><button type=button id=x>Clear</button><label><p><input type=checkbox name=consent> I agree to sign this document electronically.</label><button>Sign</button> <button name=action value=decline>Decline</button></form></section>
 <script src=/static/sign.js></script>{% endif %}

@@ -21,7 +21,7 @@ SignDesk V7 is a Flask-based electronic-signature MVP supporting document upload
 
 - Roles: admin (members and documents), owner (documents), viewer (read only), recipient (signing link only).
 - Trial and usage limits (`TRIAL_DAYS`, `TRIAL_DOC_LIMIT`, `PAID_DOC_LIMIT`) and dashboard usage figures.
-- Automatic reminders: run `flask --app app:create_app send-reminders` from a scheduler such as cron. Needs `PUBLIC_BASE_URL` and SMTP.
+- Automatic reminders: run `flask --app app:create_app send-reminders` from a scheduler such as cron (Docker Compose includes a `scheduler` service). Needs `PUBLIC_BASE_URL` and SMTP.
 - Demo only (`DEV_MODE=1 DEMO_MODE=1`): OTP printed to the server log, mock eSign and mock checkout. No SMS, Aadhaar eSign or payment takes place.
 - An older local SQLite database must be moved aside before running this version.
 
@@ -95,7 +95,7 @@ The upload endpoint accepts multipart fields `title` and `pdf`.
 ## Testing and CI
 
 Latest recorded verification:
-- 14 local pytest tests passed.
+- 26 local pytest tests passed.
 - GitHub Actions SQLite test suite passed.
 - GitHub Actions PostgreSQL 16 test suite passed.
 - Docker image build passed in GitHub Actions.
