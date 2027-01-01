@@ -16,7 +16,7 @@ Implemented and tested: owner and viewer roles, member add and remove, admin ove
 certificate, organization isolation, CSRF rejection, audit chain check.
 Implemented, not tested: organization rename, reminders (new link), reactivating an expired document.
 Mocked: email delivery (the owner copies the link from the screen; for sequential signing, presses "New link" for the next signer).
-Not implemented: Aadhaar eSign (needs an authorized provider), SMS OTP, AcroForm field filling, OpenAPI, webhooks,
+Not implemented: Aadhaar eSign (needs an authorized provider), SMS OTP, radio fields, signature field detection, OpenAPI, webhooks,
 billing/trial, automatic reminders, multiple organizations per user, PostgreSQL, migrations, Docker Compose, full docs set.
 
 ## Security limits
@@ -30,4 +30,6 @@ Create a key on the dashboard, send `Authorization: Bearer <key>`.
 - `POST /api/v1/documents/<id>/send` with `{"mode":"parallel","recipients":[{"name":"A","email":"a@x.com"}]}`
 - `POST /api/v1/documents/<id>/cancel`
 
-Dockerfile and CI workflow are included but have not been run. Set `SECRET_KEY`, mount `/app/instance`, use HTTPS.
+Dockerfile and CI workflow are included but have not been run. Set `SECRET_KEY` and `PUBLIC_BASE_URL` (https), mount `/app/instance`, use HTTPS.
+
+Signature boxes can be placed by page and coordinates after sending. Visual signatures only, not cryptographic.

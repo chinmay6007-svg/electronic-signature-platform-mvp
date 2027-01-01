@@ -1,16 +1,19 @@
 """E-signature MVP core: accounts, PDF upload, signing, audit, certificate."""
-import textwrap, base64, hashlib, hmac, io, json, os, secrets, sqlite3, time, uuid
+import threading, textwrap, base64, hashlib, hmac, io, json, os, secrets, sqlite3, time, uuid
 from pathlib import Path
 from flask import Flask, abort, flash, g, redirect, render_template, request, send_file, session
 from pypdf import PdfReader, PdfWriter
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas
+from urllib.parse import urlsplit
+from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.exceptions import HTTPException
 from werkzeug.security import check_password_hash, generate_password_hash
 
 SCHEMA = """
 create table if not exists users(id integer primary key,email text unique not null,pw text not null,org_id int not null,role text not null check(role in('owner','viewer')));
 create table if not exists api_keys(id integer primary key,org_id int not null,hash text unique not null,prefix text,revoked int default 0);
+create table if not exists placements(recipient_id integer primary key,page int,x real,y real,w real,h real);
 create table if not exists orgs(id integer primary key,name text not null);
 create table if not exists docs(id integer primary key,org_id int not null,title text,path text,sha text,mode text,status text default 'draft');
 create table if not exists recipients(id integer primary key,doc_id int not null,name text,email text,pos int,status text default 'pending',token text,expires real,sig blob,kind text,signed real);
@@ -31,6 +34,20 @@ def create_app(data="instance", secret=None, dev=None):
     if not secret: raise RuntimeError("Set SECRET_KEY (or DEV_MODE=1)")
     app.config.update(SECRET_KEY=secret, MAX_CONTENT_LENGTH=5 * 1024 * 1024,
         SESSION_COOKIE_SAMESITE="Lax", SESSION_COOKIE_SECURE=not dev)
+    base = os.getenv("PUBLIC_BASE_URL", "").rstrip("/")
+    if not dev:
+        if len(secret) < 32 or not base.startswith("https://"):
+            raise RuntimeError("Production needs a 32+ character SECRET_KEY and an https PUBLIC_BASE_URL")
+        app.config["TRUSTED_HOSTS"] = [urlsplit(base).hostname, "localhost", "127.0.0.1"]
+    app.config["PERMANENT_SESSION_LIFETIME"] = 3600 * 8
+    if os.getenv("TRUST_PROXY") == "1": app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)
+    signing_lock = threading.Lock()  # valid for one process only
+    @app.after_request
+    def headers(r):
+        r.headers.update({"X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer", "Cache-Control": "no-store",
+            "Content-Security-Policy": "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'"})
+        if not dev: r.headers["Strict-Transport-Security"] = "max-age=31536000"
+        return r
     root = Path(data).resolve(); root.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(root / "db.sqlite") as c: c.executescript(SCHEMA)
 
@@ -109,8 +126,8 @@ def create_app(data="instance", secret=None, dev=None):
                 else:
                     org = q("insert into orgs(name) values(?)", f.get("org") or email).lastrowid
                     uid = q("insert into users(email,pw,org_id,role) values(?,?,?,'owner')", email, generate_password_hash(pw), org).lastrowid
-                    session.clear(); session["uid"] = uid
-            elif u and check_password_hash(u["pw"], pw): session.clear(); session["uid"] = u["id"]
+                    session.clear(); session.permanent = True; session["uid"] = uid
+            elif u and check_password_hash(u["pw"], pw): session.clear(); session.permanent = True; session["uid"] = u["id"]
             else: flash("Invalid email or password.")
             return redirect("/")
         if not session.get("uid"): return page("login")
@@ -172,7 +189,7 @@ def create_app(data="instance", secret=None, dev=None):
         t = secrets.token_urlsafe(32)
         q("update recipients set token=?,expires=? where id=?", sha(t.encode()), time.time() + 86400 * 3, r["id"])
         log(d, actor, f"link_issued:{r['email']}")
-        url = f"{request.host_url}s/{t}"
+        url = f"{base or request.host_url.rstrip('/')}/s/{t}"
         if not request.path.startswith("/api/"): flash(f"Signing link for {r['email']} (share privately): {url}")
         return {"email": r["email"], "url": url}
 
@@ -306,11 +323,38 @@ def create_app(data="instance", secret=None, dev=None):
             y -= 25
         c.save(); b.seek(0); return PdfReader(b)
 
+    def overlay(pg, r, p):
+        b = io.BytesIO(); c = canvas.Canvas(b, pagesize=(float(pg.mediabox.right), float(pg.mediabox.top)))
+        if r["kind"] == "drawn": c.drawImage(ImageReader(io.BytesIO(r["sig"])), p["x"], p["y"], p["w"], p["h"], mask="auto")
+        else:
+            text = r["sig"].decode(); size = min(p["h"] * .7, p["w"] / max(c.stringWidth(text, "Times-Italic", 1), 1))
+            c.setFont("Times-Italic", size); c.drawString(p["x"], p["y"] + p["h"] * .2, text)
+        c.save(); b.seek(0); return PdfReader(b).pages[0]
+
+    @app.post("/doc/<int:i>/place")
+    def place(i):
+        d, u = own(i, True); f = request.form
+        r = q("select * from recipients where id=? and doc_id=? and status='pending'", f.get("rid"), i).fetchone() or abort(404)
+        if d["status"] not in OPEN: abort(409)
+        pages = PdfReader(d["path"]).pages
+        try:
+            n = int(f["page"]); x, y, w, h = (float(f[k]) for k in "xywh"); assert 1 <= n <= len(pages)
+            pg = pages[n - 1]; box = pg.mediabox
+            assert not pg.rotation and box.left <= x and box.bottom <= y and w >= 20 and h >= 10 and x + w <= box.right and y + h <= box.top
+        except Exception: flash("That box does not fit on an unrotated page of this PDF."); return redirect(f"/doc/{i}")
+        q("insert or replace into placements values(?,?,?,?,?,?)", r["id"], n, x, y, w, h)
+        log(d, u["email"], f"signature_placed:{r['email']}:page{n}:{x},{y},{w},{h}"); return redirect(f"/doc/{i}")
+
     def finish(d):
         signed = q("select * from recipients where doc_id=? order by pos", d["id"]).fetchall()
         raw = Path(d["path"]).read_bytes()
         if sha(raw) != d["sha"]: abort(409)
-        w = PdfWriter(); w.append(PdfReader(io.BytesIO(raw))); w.append(stamp(["Signature page (not Aadhaar eSign)"], signed))
+        w = PdfWriter(clone_from=PdfReader(io.BytesIO(raw))); rest = []
+        for r in signed:
+            p = q("select * from placements where recipient_id=?", r["id"]).fetchone()
+            if p: w.pages[p["page"] - 1].merge_page(overlay(w.pages[p["page"] - 1], r, p))
+            else: rest.append(r)
+        if rest: w.append(stamp(["Signature page (not Aadhaar eSign)"], rest))
         w.write(d["path"] + ".signed")
         final = sha(Path(d["path"] + ".signed").read_bytes())
         c = PdfWriter(); c.append(stamp(["Completion certificate", f"Document {d['id']}: {d['title']}", f"Workflow: {d['mode']}",
@@ -339,6 +383,8 @@ def create_app(data="instance", secret=None, dev=None):
 
     @app.route("/sign", methods=["GET", "POST"])
     def sign():
+        with signing_lock: return do_sign()
+    def do_sign():
         r = q("select * from recipients where id=?", session.get("rid")).fetchone() or abort(403)
         d = q("select * from docs where id=?", r["doc_id"]).fetchone()
         if r["status"] != "pending" or d["status"] not in OPEN or r["expires"] < time.time(): return page("done", status=r["status"])

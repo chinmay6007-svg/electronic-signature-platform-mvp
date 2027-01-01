@@ -4,5 +4,8 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY app.py .
 COPY templates templates
+RUN useradd -m app && mkdir instance && chown app instance
+USER app
 EXPOSE 8000
-CMD ["gunicorn","-w","1","-b","0.0.0.0:8000","app:create_app()"]
+HEALTHCHECK CMD python -c "import urllib.request as u;u.urlopen('http://127.0.0.1:8000/health')"
+CMD ["gunicorn","-w","1","--threads","4","--graceful-timeout","30","-b","0.0.0.0:8000","app:create_app()"]

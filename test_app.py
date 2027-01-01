@@ -54,6 +54,7 @@ def test_template_cancel_expiry(tmp_path, monkeypatch):
     assert "template_populated" in r.text
     import time; later = time.time() + 86400 * 4
     monkeypatch.setattr(time, "time", lambda: later)
+    post(o, "/", action="login", email="o@x.com", password="long-password-1")
     assert "expired" in o.get("/doc/1").text and app.test_client().get(f"/s/{t[0]}").status_code == 404
     post(o, "/doc/1", action="cancel"); assert "cancelled" in o.get("/doc/1").text
 
@@ -105,3 +106,21 @@ def test_audit_truncation(tmp_path):
     app, o, _ = start(tmp_path, "parallel")
     with sqlite3.connect(tmp_path / "db.sqlite") as c: c.execute("delete from audit where id=(select max(id) from audit)")
     assert "BROKEN" in o.get("/doc/1").text
+
+def test_placement(tmp_path):
+    from pypdf import PdfReader
+    app, o, t = start(tmp_path, "parallel")
+    post(o, "/doc/1/place", rid="1", page="1", x="60", y="80", w="180", h="50")
+    assert "does not fit" in post(o, "/doc/1/place", rid="2", page="1", x="900", y="80", w="180", h="50").text
+    for token in t: sign(app, token)
+    pages = PdfReader(io.BytesIO(o.get("/file/1/signed").data)).pages
+    assert len(pages) == 2 and "Signer" in pages[0].extract_text()
+
+def test_production_config(tmp_path, monkeypatch):
+    import pytest
+    with pytest.raises(RuntimeError): create_app(tmp_path, "short", dev=False)
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://sign.example.com")
+    c = create_app(tmp_path, "k" * 32, dev=False).test_client()
+    assert c.get("/health", base_url="https://evil.test").status_code == 400
+    r = c.get("/health", base_url="https://sign.example.com")
+    assert r.status_code == 200 and r.headers["X-Frame-Options"] == "DENY"
