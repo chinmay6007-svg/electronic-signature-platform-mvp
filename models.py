@@ -26,3 +26,36 @@ class Placement(Base):
 class Audit(Base):
     __tablename__ = "audit"; id = pk(); org_id = fk("orgs"); doc_id = fk("docs"); actor = Column(Text); event = Column(Text)
     ts = Column(Double); doc_sha = Column(Text); prev = Column(Text); hash = Column(Text)
+
+class WebhookEndpoint(Base):
+    __tablename__ = "webhook_endpoints"
+
+    id = pk()
+    org_id = fk("orgs", nullable=False)
+    url = Column(Text, nullable=False)
+    secret_enc = Column(LargeBinary, nullable=False)
+    events = Column(Text, nullable=False)
+    active = Column(Integer, nullable=False, server_default="1")
+    created_at = Column(Double, nullable=False)
+
+
+class WebhookDelivery(Base):
+    __tablename__ = "webhook_deliveries"
+
+    id = pk()
+    endpoint_id = Column(
+        Integer,
+        ForeignKey("webhook_endpoints.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    event = Column(Text, nullable=False)
+    payload = Column(Text, nullable=False)
+    status = Column(Text, nullable=False, server_default="pending")
+    attempts = Column(Integer, nullable=False, server_default="0")
+    next_attempt_at = Column(Double, nullable=False)
+    response_code = Column(Integer)
+    last_error = Column(Text)
+    created_at = Column(Double, nullable=False)
+    delivered_at = Column(Double)
+    claimed_at = Column(Double)

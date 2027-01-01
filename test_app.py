@@ -147,3 +147,231 @@ def test_shared_rate_limit(tmp_path):
     a, b = (create_app(tmp_path, "k", dev=True, redis_client=r).test_client() for _ in range(2))
     codes = [(a if i % 2 else b).get("/api/v1/documents").status_code for i in range(61)]
     assert codes[-1] == 429
+
+
+def test_webhook_management(tmp_path):
+    import sqlite3
+
+    app = create_app(tmp_path, "k", dev=True)
+    owner1 = owner(app)
+    client = app.test_client()
+
+    key1 = re.search(r"sk_[\w-]+", post(owner1, "/keys").text)[0]
+    h1 = {"Authorization": f"Bearer {key1}"}
+
+    created = client.post(
+        "/api/v1/webhooks",
+        headers=h1,
+        json={
+            "url": "https://hooks.example.com/events",
+            "events": ["document.completed", "document.signed"],
+        },
+    )
+    assert created.status_code == 201
+    result = created.get_json()
+    endpoint_id = result["data"]["id"]
+    signing_secret = result["secret"]
+    assert signing_secret.startswith("whsec_")
+
+    listing = client.get("/api/v1/webhooks", headers=h1)
+    assert listing.status_code == 200
+    assert len(listing.get_json()["data"]) == 1
+    assert "secret" not in listing.get_json()["data"][0]
+
+    db = sqlite3.connect(str(tmp_path / "db.sqlite"))
+    encrypted = db.execute(
+        "SELECT secret_enc FROM webhook_endpoints WHERE id=?",
+        (endpoint_id,),
+    ).fetchone()[0]
+    db.close()
+    assert signing_secret.encode() not in encrypted
+
+    other = owner(app, "z@x.com")
+    key2 = re.search(r"sk_[\w-]+", post(other, "/keys").text)[0]
+    h2 = {"Authorization": f"Bearer {key2}"}
+
+    assert client.delete(
+        f"/api/v1/webhooks/{endpoint_id}", headers=h2
+    ).status_code == 404
+
+    assert client.delete(
+        f"/api/v1/webhooks/{endpoint_id}", headers=h1
+    ).status_code == 200
+
+    listing = client.get("/api/v1/webhooks", headers=h1)
+    assert listing.get_json()["data"][0]["active"] is False
+
+    assert client.post(
+        "/api/v1/webhooks",
+        headers=h1,
+        json={"url": "http://127.0.0.1/hook", "events": ["document.signed"]},
+    ).status_code == 400
+
+    assert client.post(
+        "/api/v1/webhooks",
+        headers=h1,
+        json={"url": "https://hooks.example.com", "events": ["unknown.event"]},
+    ).status_code == 400
+
+def test_webhook_upload_event_queued(tmp_path):
+    import sqlite3
+    import json
+
+    app = create_app(tmp_path, "k", dev=True)
+    account = owner(app)
+    client = app.test_client()
+
+    key = re.search(r"sk_[\w-]+", post(account, "/keys").text)[0]
+    headers = {"Authorization": f"Bearer {key}"}
+
+    sub = client.post("/api/v1/webhooks", headers=headers, json={
+        "url": "https://hooks.example.com/events",
+        "events": ["document.uploaded"],
+    })
+    assert sub.status_code == 201
+    endpoint_id = sub.get_json()["data"]["id"]
+
+    uploaded = client.post("/api/v1/documents", headers=headers, data={
+        "title": "Webhook test",
+        "pdf": (io.BytesIO(pdf()), "test.pdf"),
+    })
+    assert uploaded.status_code == 201
+    document_id = uploaded.get_json()["data"]["id"]
+
+    db = sqlite3.connect(str(tmp_path / "db.sqlite"))
+    db.row_factory = sqlite3.Row
+    rows = db.execute(
+        "SELECT event,status,attempts,payload FROM webhook_deliveries WHERE endpoint_id=?",
+        (endpoint_id,),
+    ).fetchall()
+    db.close()
+
+    assert len(rows) == 1
+    assert rows[0]["event"] == "document.uploaded"
+    assert rows[0]["status"] == "pending"
+    assert rows[0]["attempts"] == 0
+    payload = json.loads(rows[0]["payload"])
+    assert payload["type"] == "document.uploaded"
+    assert payload["data"]["document_id"] == document_id
+
+
+def test_webhook_worker_rejects_private_ip(tmp_path, monkeypatch):
+    app = create_app(tmp_path, "k", dev=True)
+    o = owner(app)
+    c = app.test_client()
+
+    key = re.search(r"sk_[\w-]+", post(o, "/keys").text)[0]
+    headers = {"Authorization": f"Bearer {key}"}
+
+    endpoint = c.post(
+        "/api/v1/webhooks",
+        headers=headers,
+        json={
+            "url": "https://hooks.example.com/events",
+            "events": ["document.uploaded"],
+        },
+    )
+    assert endpoint.status_code == 201
+
+    c.post(
+        "/api/v1/documents",
+        headers=headers,
+        data={"title": "Test", "pdf": (io.BytesIO(pdf()), "a.pdf")},
+    )
+
+    monkeypatch.setattr(
+        "app.socket.getaddrinfo",
+        lambda *a, **kw: [
+            (2, 1, 6, "", ("127.0.0.1", 443))
+        ],
+    )
+
+    with app.app_context():
+        count = app.extensions["process_webhook_deliveries"](10)
+    assert count == 1
+
+    from sqlalchemy import text
+    with app.app_context():
+        db = app.extensions
+        engine = None
+
+    # Verify the queued delivery was retried, not delivered.
+    import sqlite3
+    conn = sqlite3.connect(tmp_path / "db.sqlite")
+    row = conn.execute(
+        "select status, attempts, last_error, claimed_at "
+        "from webhook_deliveries"
+    ).fetchone()
+    conn.close()
+
+    assert row[0] == "pending"
+    assert row[1] == 1
+    assert "non-public IP" in row[2]
+    assert row[3] is None
+
+
+def test_webhook_worker_delivers_signed_event(tmp_path, monkeypatch):
+    import sqlite3
+    import hmac
+    import hashlib
+
+    app = create_app(tmp_path, "k", dev=True)
+    account = owner(app)
+    client = app.test_client()
+    key = re.search(r"sk_[\w-]+", post(account, "/keys").text)[0]
+    headers = {"Authorization": f"Bearer {key}"}
+
+    endpoint = client.post("/api/v1/webhooks", headers=headers, json={
+        "url": "https://hooks.example.com/events",
+        "events": ["document.uploaded"],
+    }).get_json()
+
+    secret = endpoint["secret"]
+
+    uploaded = client.post("/api/v1/documents", headers=headers, data={
+        "title": "Delivery test",
+        "pdf": (io.BytesIO(pdf()), "test.pdf"),
+    })
+    assert uploaded.status_code == 201
+
+    monkeypatch.setattr(
+        "app.socket.getaddrinfo",
+        lambda *a, **kw: [(2, 1, 6, "", ("8.8.8.8", 443))],
+    )
+
+    captured = {}
+
+    def fake_sender(host, ip, path, body, request_headers):
+        captured.update({
+            "host": host,
+            "ip": ip,
+            "path": path,
+            "body": body,
+            "headers": request_headers,
+        })
+        return 204
+
+    app.extensions["webhook_http_sender"] = fake_sender
+
+    with app.app_context():
+        count = app.extensions["process_webhook_deliveries"](10)
+
+    assert count == 1
+    assert captured["host"] == "hooks.example.com"
+    assert captured["ip"] == "8.8.8.8"
+    assert captured["path"] == "/events"
+
+    expected = hmac.new(
+        secret.encode(), captured["body"], hashlib.sha256
+    ).hexdigest()
+    assert captured["headers"]["X-SignDesk-Signature"] == "v1=" + expected
+    assert captured["headers"]["X-SignDesk-Event"] == "document.uploaded"
+
+    conn = sqlite3.connect(tmp_path / "db.sqlite")
+    row = conn.execute(
+        "SELECT status,attempts,response_code,claimed_at "
+        "FROM webhook_deliveries"
+    ).fetchone()
+    conn.close()
+
+    assert row == ("delivered", 1, 204, None)

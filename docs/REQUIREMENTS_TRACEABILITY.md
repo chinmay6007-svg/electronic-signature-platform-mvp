@@ -18,8 +18,11 @@ This document records implementation status and the scope of verification for th
 | Celery and scheduled reminders | Not implemented. |
 | Recipient accounts, invitations, suspension, email verification, password reset and full administration | Not implemented as a complete account-management feature set. |
 | Coordinate-based signature placement | Implemented. Automatic field detection and rotated-page handling are not implemented. |
-| Email, SMS OTP, webhooks, OpenAPI, payments, subscriptions and analytics | Not implemented. |
+| Webhooks | Implemented: endpoint management, encrypted secrets, event queueing, HMAC-SHA256 signatures, HTTPS delivery, retry handling and delivery leases. Automated tests cover management, queueing, private-IP rejection and successful delivery. Queue insertion is not atomic with audit logging; delivery is at-least-once. |
+| OpenAPI specification | Implemented in `docs/openapi.yaml`; API coverage remains a REST API subset. |
+| Email and SMS OTP delivery | Not implemented with verified production providers. |
 | Aadhaar eSign | Not implemented; requires an approved provider and credentials for real use. |
+| Payments, subscriptions and analytics | Not implemented as complete features. |
 | Independent penetration testing | Not completed; requires an external security assessor. |
 
 ## Verification Notes

@@ -21,7 +21,8 @@ if config.config_file_name is not None:
 import os
 from models import Base
 target_metadata = Base.metadata
-if os.getenv("DATABASE_URL"): config.set_main_option("sqlalchemy.url", os.environ["DATABASE_URL"])
+database_url = os.getenv("DATABASE_URL") or "sqlite:///instance/db.sqlite"
+config.set_main_option("sqlalchemy.url", database_url)
 
 # other values from the config, defined by the needs of env.py,
 # can be acquired:

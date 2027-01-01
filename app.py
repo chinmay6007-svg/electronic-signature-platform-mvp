@@ -14,7 +14,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from contextlib import contextmanager
 from sqlalchemy import create_engine, text
 from models import Base
-import re
+import re, ipaddress, socket, ssl, http.client
 from werkzeug.exceptions import HTTPException
 from werkzeug.security import check_password_hash, generate_password_hash
 
@@ -146,6 +146,57 @@ def create_app(data="instance", secret=None, dev=None, redis_client=None, databa
             digest = mac(prev, *f)
             q("insert into audit(org_id,doc_id,actor,event,ts,doc_sha,prev,hash) values(?,?,?,?,?,?,?,?)", *f, prev, digest)
             write_checkpoint(doc["id"], count + 1, digest)
+
+            # Convert supported audit events into webhook events.
+            webhook_event = None
+            if event == "document_uploaded":
+                webhook_event = "document.uploaded"
+            elif event.startswith("request_created:"):
+                webhook_event = "document.sent"
+            elif event == "cancelled":
+                webhook_event = "document.cancelled"
+            elif event == "declined":
+                webhook_event = "document.declined"
+            elif event.startswith("signed:"):
+                webhook_event = "document.signed"
+            elif event == "signing_completed":
+                webhook_event = "document.completed"
+            elif event == "expired":
+                webhook_event = "document.expired"
+
+            if webhook_event:
+                endpoints = q(
+                    "select id,events from webhook_endpoints "
+                    "where org_id=? and active=1",
+                    doc["org_id"],
+                ).fetchall()
+
+                payload = json.dumps({
+                    "id": str(uuid.uuid4()),
+                    "type": webhook_event,
+                    "created_at": ts,
+                    "data": {
+                        "document_id": doc["id"],
+                        "title": doc["title"],
+                        "status": doc["status"],
+                        "document_sha256": doc["sha"],
+                    },
+                })
+
+                for endpoint in endpoints:
+                    try:
+                        subscribed = json.loads(endpoint["events"])
+                    except (TypeError, ValueError):
+                        continue
+
+                    if webhook_event in subscribed:
+                        q(
+                            "insert into webhook_deliveries"
+                            "(endpoint_id,event,payload,status,attempts,"
+                            "next_attempt_at,created_at) "
+                            "values(?,?,?,'pending',0,?,?)",
+                            endpoint["id"], webhook_event, payload, ts, ts,
+                        )
 
     anchors = Path(os.getenv("AUDIT_ANCHOR") or root / "anchors.log")
 
@@ -373,6 +424,252 @@ def create_app(data="instance", secret=None, dev=None, redis_client=None, databa
         if not done: abort(409, "cannot cancel")
         q("update recipients set token=null where doc_id=?", i); log(d, "api", "cancelled")
         return {"data": {"id": i, "status": "cancelled"}}
+
+    WEBHOOK_EVENTS = {
+        "document.uploaded", "document.sent", "document.cancelled",
+        "document.declined", "document.signed", "document.completed",
+        "document.expired",
+    }
+    webhook_box = box or (
+        AESGCM(hashlib.sha256(("signdesk-webhook:" + secret).encode()).digest())
+        if dev else None
+    )
+
+    def webhook_url_valid(value):
+        try:
+            u = urlsplit(value)
+            if (u.scheme != "https" or not u.hostname or u.username
+                    or u.password or u.port not in (None, 443)):
+                return False
+            if u.hostname.lower() == "localhost" or u.hostname.endswith(".localhost"):
+                return False
+            try:
+                if not ipaddress.ip_address(u.hostname).is_global:
+                    return False
+            except ValueError:
+                pass
+            return True
+        except ValueError:
+            return False
+
+
+    def process_webhook_deliveries(limit=100):
+        """Deliver queued webhooks with leases, signatures and bounded retries."""
+        now = time.time()
+        processed = 0
+        max_attempts = 8
+
+        class PinnedHTTPSConnection(http.client.HTTPSConnection):
+            def __init__(self, host, address, timeout=8):
+                super().__init__(host, port=443, timeout=timeout,
+                                 context=ssl.create_default_context())
+                self.pinned_address = address
+
+            def connect(self):
+                raw = socket.create_connection(
+                    (self.pinned_address, self.port), timeout=self.timeout
+                )
+                self.sock = self._context.wrap_socket(
+                    raw, server_hostname=self.host
+                )
+
+        for _ in range(max(1, min(int(limit), 1000))):
+            now = time.time()
+            stale = now - 300
+
+            candidate = q(
+                "select id from webhook_deliveries "
+                "where (status='pending' and next_attempt_at<=?) "
+                "or (status='processing' and claimed_at<?) "
+                "order by next_attempt_at,id limit 1",
+                now, stale
+            ).fetchone()
+
+            if not candidate:
+                break
+
+            delivery_id = candidate["id"]
+            claimed = q(
+                "update webhook_deliveries "
+                "set status='processing',claimed_at=? "
+                "where id=? and ((status='pending' and next_attempt_at<=?) "
+                "or (status='processing' and claimed_at<?))",
+                now, delivery_id, now, stale
+            ).rowcount
+
+            if not claimed:
+                continue
+
+            row = q(
+                "select d.*,e.url,e.secret_enc,e.org_id,e.active "
+                "from webhook_deliveries d "
+                "join webhook_endpoints e on e.id=d.endpoint_id "
+                "where d.id=?",
+                delivery_id
+            ).fetchone()
+
+            if not row:
+                continue
+
+            if not row["active"]:
+                q(
+                    "update webhook_deliveries set status='failed',"
+                    "claimed_at=NULL,last_error=? where id=?",
+                    "Webhook endpoint is disabled", delivery_id
+                )
+                processed += 1
+                continue
+
+            attempts = row["attempts"] + 1
+            response_code = None
+            error = None
+
+            try:
+                u = urlsplit(row["url"])
+                host = u.hostname
+
+                if (u.scheme != "https" or not host or u.username
+                        or u.password or u.port not in (None, 443)
+                        or u.fragment):
+                    raise ValueError("Invalid webhook destination")
+
+                addresses = socket.getaddrinfo(
+                    host, 443, type=socket.SOCK_STREAM
+                )
+                ips = list(dict.fromkeys(item[4][0] for item in addresses))
+
+                if not ips or any(
+                    not ipaddress.ip_address(ip.split("%")[0]).is_global
+                    for ip in ips
+                ):
+                    raise ValueError("Destination resolves to a non-public IP")
+
+                secret_enc = bytes(row["secret_enc"])
+                nonce, ciphertext = secret_enc[:12], secret_enc[12:]
+                signing_secret = webhook_box.decrypt(
+                    nonce, ciphertext,
+                    f"webhook-org:{row['org_id']}".encode()
+                )
+
+                body = row["payload"].encode("utf-8")
+                signature = hmac.new(
+                    signing_secret, body, hashlib.sha256
+                ).hexdigest()
+
+                path = u.path or "/"
+                if u.query:
+                    path += "?" + u.query
+
+                headers = {
+                    "Content-Type": "application/json",
+                    "User-Agent": "SignDesk-Webhooks/1.0",
+                    "X-SignDesk-Event": row["event"],
+                    "X-SignDesk-Delivery": str(delivery_id),
+                    "X-SignDesk-Signature": "v1=" + signature,
+                }
+                sender = app.extensions.get("webhook_http_sender")
+                if sender:
+                    response_code = sender(host, ips[0], path, body, headers)
+                else:
+                    conn = PinnedHTTPSConnection(host, ips[0], timeout=8)
+                    try:
+                        conn.request("POST", path, body=body, headers=headers)
+                        response = conn.getresponse()
+                        response_code = response.status
+                        response.read(4096)
+                    finally:
+                        conn.close()
+
+            except Exception as exc:
+                error = str(exc)[:500]
+
+            finished = time.time()
+
+            if error is None:
+                q(
+                    "update webhook_deliveries set status='delivered',"
+                    "attempts=?,response_code=?,last_error=NULL,"
+                    "delivered_at=?,claimed_at=NULL where id=?",
+                    attempts, response_code, finished, delivery_id
+                )
+            else:
+                status = "failed" if attempts >= max_attempts else "pending"
+                delay = min(3600, 2 ** min(attempts, 10))
+                q(
+                    "update webhook_deliveries set status=?,attempts=?,"
+                    "response_code=?,last_error=?,next_attempt_at=?,"
+                    "claimed_at=NULL where id=?",
+                    status, attempts, response_code, error,
+                    finished + delay, delivery_id
+                )
+
+            processed += 1
+
+        return processed
+
+    app.extensions["process_webhook_deliveries"] = process_webhook_deliveries
+
+    @app.cli.command("deliver-webhooks")
+    def deliver_webhooks_command():
+        """Process up to 100 due webhook deliveries."""
+        count = process_webhook_deliveries(100)
+        print(f"Processed {count} webhook deliveries.")
+
+    @app.route("/api/v1/webhooks", methods=["GET", "POST"])
+    def api_webhooks():
+        org = api_org()
+        if request.method == "GET":
+            rows = q(
+                "select id,url,events,active,created_at "
+                "from webhook_endpoints where org_id=? order by id desc",
+                org
+            ).fetchall()
+            return {"data": [
+                {"id": r["id"], "url": r["url"],
+                 "events": json.loads(r["events"]),
+                 "active": bool(r["active"]), "created_at": r["created_at"]}
+                for r in rows
+            ]}
+
+        body = request.get_json(silent=True) or {}
+        url = body.get("url")
+        events = body.get("events")
+        if not isinstance(url, str) or not webhook_url_valid(url):
+            abort(400, "A valid public HTTPS URL on port 443 is required")
+        if (not isinstance(events, list) or not events
+                or any(not isinstance(e, str) or e not in WEBHOOK_EVENTS for e in events)
+                or len(set(events)) != len(events)):
+            abort(400, "events must be a non-empty list of supported event names")
+        if webhook_box is None:
+            abort(503, "Webhook secret encryption is unavailable")
+
+        signing_secret = "whsec_" + secrets.token_urlsafe(32)
+        nonce = os.urandom(12)
+        encrypted = nonce + webhook_box.encrypt(
+            nonce, signing_secret.encode(), f"webhook-org:{org}".encode()
+        )
+        endpoint_id = q(
+            "insert into webhook_endpoints(org_id,url,secret_enc,events,created_at) "
+            "values(?,?,?,?,?) returning id",
+            org, url, encrypted, json.dumps(events), time.time()
+        ).fetchone()[0]
+        return {
+            "data": {"id": endpoint_id, "url": url, "events": events,
+                     "active": True},
+            "secret": signing_secret,
+            "warning": "Save this secret now. It will not be shown again."
+        }, 201
+
+    @app.delete("/api/v1/webhooks/<int:endpoint_id>")
+    def api_webhook_delete(endpoint_id):
+        org = api_org()
+        changed = q(
+            "update webhook_endpoints set active=0 where id=? and org_id=? and active=1",
+            endpoint_id, org
+        ).rowcount
+        if not changed:
+            abort(404, "Webhook endpoint not found")
+        return {"data": {"id": endpoint_id, "active": False}}
 
     @app.get("/ready")
     def ready():
