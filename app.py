@@ -51,8 +51,14 @@ def create_app(data="instance", secret=None, dev=None):
         prev, ts = last[0] if last else "", time.time()
         f = (doc["org_id"], doc["id"], actor, event, ts, doc["sha"])
         q("insert into audit(org_id,doc_id,actor,event,ts,doc_sha,prev,hash) values(?,?,?,?,?,?,?,?)", *f, prev, mac(prev, *f))
+        n = q("select count(*) from audit where doc_id=?", doc["id"]).fetchone()[0]
+        with anchors.open("a") as a: a.write(f"{doc['id']} {n} {mac(prev, *f)}\n")
         q("commit")
-    def intact(rows):
+    anchors = Path(os.getenv("AUDIT_ANCHOR") or root / "anchors.log")
+    def intact(rows, doc_id):
+        seen = [l.split() for l in anchors.read_text().splitlines()] if anchors.exists() else []
+        last = next((a for a in reversed(seen) if a[0] == str(doc_id)), None)
+        if last and (len(rows) != int(last[1]) or not rows or rows[-1]["hash"] != last[2]): return False
         prev = ""
         for r in rows:
             f = [r[k] for k in ("org_id", "doc_id", "actor", "event", "ts", "doc_sha")]
@@ -243,6 +249,29 @@ def create_app(data="instance", secret=None, dev=None):
     def health():
         q("select 1"); return {"status": "ok"}
 
+    def form_fields(d):
+        found = (PdfReader(d["path"]).get_fields() or {}).items()
+        return [(k, "text" if v.get("/FT") == "/Tx" else "checkbox") for k, v in found
+                if v.get("/FT") == "/Tx" or (v.get("/FT") == "/Btn" and not int(v.get("/Ff", 0)) & (32768 | 65536))]
+
+    @app.post("/doc/<int:i>/fill")
+    def fill(i):
+        d, u = own(i, True)
+        if d["status"] != "draft": abort(409)
+        reader = PdfReader(d["path"]); states = reader.get_fields() or {}; values = {}
+        for name, kind in form_fields(d):
+            v = request.form.get("f:" + name, "")
+            if kind == "checkbox":
+                on = [x for x in states[name].get("/_States_", []) if x != "/Off"]
+                values[name] = on[0] if v and on else "/Off"
+            elif v: values[name] = v[:200]
+        w = PdfWriter(clone_from=reader)
+        for pg in w.pages:
+            if "/Annots" in pg: w.update_page_form_field_values(pg, values, auto_regenerate=False)
+        path = root / f"{uuid.uuid4().hex}.pdf"; w.write(path)
+        q("update docs set path=?,sha=? where id=?", str(path), sha(path.read_bytes()), i)
+        log(own(i)[0], u["email"], "form_filled"); return redirect(f"/doc/{i}")
+
     @app.route("/doc/<int:i>", methods=["GET", "POST"])
     def doc(i):
         d, u = own(i, request.method == "POST")
@@ -264,7 +293,7 @@ def create_app(data="instance", secret=None, dev=None):
                 send(d, people, mode, u["email"])
             return redirect(request.path)
         events = q("select * from audit where doc_id=? order by id", i).fetchall()
-        return page("doc", u=u, d=d, people=q("select * from recipients where doc_id=? order by pos", i).fetchall(), events=events, ok=intact(events))
+        return page("doc", u=u, d=d, people=q("select * from recipients where doc_id=? order by pos", i).fetchall(), events=events, ok=intact(events, i), fields=form_fields(d) if d["status"] == "draft" else [])
 
     def stamp(lines, sigs=()):
         b = io.BytesIO(); c = canvas.Canvas(b); y = 800

@@ -86,3 +86,22 @@ def test_api(tmp_path):
 def test_rate_limit(tmp_path):
     c = create_app(tmp_path, "k", dev=True).test_client()
     assert [c.get("/api/v1/documents").status_code for _ in range(61)][-1] == 429
+
+def form_pdf():
+    b = io.BytesIO(); c = canvas.Canvas(b)
+    c.drawString(50, 760, "Fillable agreement"); c.drawString(50, 705, "Name"); c.acroForm.textfield(name="name", x=120, y=695, width=200)
+    c.drawString(50, 665, "Agreed"); c.acroForm.checkbox(name="agreed", x=120, y=660); c.save(); return b.getvalue()
+
+def test_form_fill(tmp_path):
+    from pypdf import PdfReader
+    app = create_app(tmp_path, "k", dev=True); o = owner(app)
+    post(o, "/upload", title="Form", pdf=(io.BytesIO(form_pdf()), "f.pdf"))
+    post(o, "/doc/1/fill", **{"f:name": "Asha", "f:agreed": "on"})
+    f = PdfReader(io.BytesIO(o.get("/file/1/original").data)).get_fields()
+    assert f["name"]["/V"] == "Asha" and f["agreed"]["/V"] != "/Off"
+
+def test_audit_truncation(tmp_path):
+    import sqlite3
+    app, o, _ = start(tmp_path, "parallel")
+    with sqlite3.connect(tmp_path / "db.sqlite") as c: c.execute("delete from audit where id=(select max(id) from audit)")
+    assert "BROKEN" in o.get("/doc/1").text

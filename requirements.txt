@@ -3,3 +3,4 @@ pypdf
 reportlab
 pytest
 gunicorn
+pillow
