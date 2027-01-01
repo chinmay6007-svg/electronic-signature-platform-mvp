@@ -54,6 +54,7 @@ Install dependencies:
 
 ```bash
 pip install -r requirements.txt
+```
 
 Start the application with `DEV_MODE=1 python app.py`.
 
@@ -111,9 +112,9 @@ See the `docs/` directory:
 
 ## Known Limitations
 
-- Email delivery is mocked; signing links are displayed on screen.
+- Signing links are emailed when `SMTP_HOST`, `SMTP_USER` and `SMTP_PASSWORD` are set (optional: `SMTP_PORT`, `SMTP_FROM`); owners also see links on screen.
 - Full recipient account management is not implemented.
-- SMS OTP, Aadhaar eSign provider integration and webhooks are not implemented.
+- SMS OTP, Aadhaar eSign provider integration are not implemented.
 - Automatic reminders, billing, subscriptions and analytics are not implemented.
 - Automatic PDF signature-field detection is not implemented.
 - Full production deployment, disaster recovery and independent penetration testing remain outstanding.

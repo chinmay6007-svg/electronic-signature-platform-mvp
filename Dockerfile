@@ -2,7 +2,7 @@ FROM python:3.12-slim
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY app.py models.py alembic.ini migrate_sqlite.py ./
+COPY app.py models.py mailer.py alembic.ini migrate_sqlite.py ./
 COPY migrations migrations
 COPY templates templates
 COPY static static

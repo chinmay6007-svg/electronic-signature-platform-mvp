@@ -35,6 +35,8 @@ TEMPLATES = {
 FIELDS = ("recipient", "organization", "date", "title", "reference")
 sha = lambda b: hashlib.sha256(b).hexdigest()
 
+from mailer import send_link
+
 def create_app(data="instance", secret=None, dev=None, redis_client=None, database_url=None):
     app = Flask(__name__)
     dev = os.getenv("DEV_MODE") == "1" if dev is None else dev
@@ -352,7 +354,9 @@ def create_app(data="instance", secret=None, dev=None, redis_client=None, databa
         q("update recipients set token=?,expires=? where id=?", sha(t.encode()), time.time() + 86400 * 3, r["id"])
         log(d, actor, f"link_issued:{r['email']}")
         url = f"{base or request.host_url.rstrip('/')}/s/{t}"
-        if not request.path.startswith("/api/"): flash(f"Signing link for {r['email']} (share privately): {url}")
+        sent = send_link(r["email"], d["title"], url)
+        if sent: log(d, "system", f"link_emailed:{r['email']}")
+        if actor != "system" and not request.path.startswith("/api/"): flash(f"Signing link for {r['email']} (share privately): {url}")
         return {"email": r["email"], "url": url}
 
     def send(d, people, mode, actor):
@@ -828,7 +832,8 @@ def create_app(data="instance", secret=None, dev=None, redis_client=None, databa
             else: q("update docs set status='partially_signed' where id=?", d["id"])
             if not nxt: pass
             elif d["mode"] == "sequential":
-                log(d, "system", f"next_signer:{nxt['email']}")  # owner issues the link
+                log(d, "system", f"next_signer:{nxt['email']}")  # owner can reissue the link
+                if os.getenv("SMTP_HOST"): invite(d, nxt, "system")
         return redirect("/sign")
     return app
 
