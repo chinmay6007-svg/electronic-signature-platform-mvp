@@ -225,3 +225,4 @@ __marimo__/
 instance/
 __pycache__/
 .env
+dump.rdb

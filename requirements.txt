@@ -7,3 +7,6 @@ pillow
 cryptography
 redis
 fakeredis
+sqlalchemy
+alembic
+psycopg[binary]

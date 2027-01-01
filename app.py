@@ -1,5 +1,5 @@
 """E-signature MVP core: accounts, PDF upload, signing, audit, certificate."""
-import threading, textwrap, base64, hashlib, hmac, io, json, os, secrets, sqlite3, time, uuid
+import threading, textwrap, base64, hashlib, hmac, io, json, os, secrets, time, uuid
 from pathlib import Path
 from flask import Flask, abort, flash, g, redirect, render_template, request, send_file, session
 from pypdf import PdfReader, PdfWriter
@@ -9,18 +9,22 @@ from urllib.parse import urlsplit
 from werkzeug.middleware.proxy_fix import ProxyFix
 import redis
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from contextlib import contextmanager
+from sqlalchemy import create_engine, text
+from models import Base
+import re
 from werkzeug.exceptions import HTTPException
 from werkzeug.security import check_password_hash, generate_password_hash
 
-SCHEMA = """
-create table if not exists users(id integer primary key,email text unique not null,pw text not null,org_id int not null,role text not null check(role in('owner','viewer')));
-create table if not exists api_keys(id integer primary key,org_id int not null,hash text unique not null,prefix text,revoked int default 0);
-create table if not exists placements(recipient_id integer primary key,page int,x real,y real,w real,h real);
-create table if not exists orgs(id integer primary key,name text not null);
-create table if not exists docs(id integer primary key,org_id int not null,title text,path text,sha text,mode text,status text default 'draft');
-create table if not exists recipients(id integer primary key,doc_id int not null,name text,email text,pos int,status text default 'pending',token text,expires real,sig blob,kind text,signed real);
-create table if not exists audit(id integer primary key,org_id int,doc_id int,actor text,event text,ts real,doc_sha text,prev text,hash text);
-"""
+class Row(dict):
+    def __getitem__(self, k): return list(self.values())[k] if isinstance(k, int) else super().__getitem__(k)
+class Result:
+    def __init__(self, r):
+        self.rowcount = r.rowcount
+        self.rows = [Row(m) for m in r.mappings()] if r.returns_rows else []
+    def fetchone(self): return self.rows[0] if self.rows else None
+    def fetchall(self): return self.rows
+
 OPEN = ("pending", "partially_signed")
 TEMPLATES = {
  "nda": ("Non-Disclosure Agreement", "{organization} and {recipient} agree on {date} to keep confidential all information shared under {title}, reference {reference}."),
@@ -29,7 +33,7 @@ TEMPLATES = {
 FIELDS = ("recipient", "organization", "date", "title", "reference")
 sha = lambda b: hashlib.sha256(b).hexdigest()
 
-def create_app(data="instance", secret=None, dev=None, redis_client=None):
+def create_app(data="instance", secret=None, dev=None, redis_client=None, database_url=None):
     app = Flask(__name__)
     dev = os.getenv("DEV_MODE") == "1" if dev is None else dev
     secret = secret or os.getenv("SECRET_KEY") or (secrets.token_hex(32) if dev else None)
@@ -57,7 +61,7 @@ def create_app(data="instance", secret=None, dev=None, redis_client=None):
         if not box: raise RuntimeError("DATA_KEY missing")
         return box.decrypt(raw[4:16], raw[16:], path.name.encode())
     if redis_client is None and os.getenv("REDIS_URL"): redis_client = redis.from_url(os.getenv("REDIS_URL"), socket_timeout=2)
-    signing_lock = threading.Lock()  # valid for one process only
+    if not dev and redis_client is None: raise RuntimeError("Production needs REDIS_URL")
     @app.after_request
     def headers(r):
         r.headers.update({"X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer", "Cache-Control": "no-store",
@@ -65,28 +69,40 @@ def create_app(data="instance", secret=None, dev=None, redis_client=None):
         if not dev: r.headers["Strict-Transport-Security"] = "max-age=31536000"
         return r
     root = Path(data).resolve(); root.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(root / "db.sqlite") as c: c.executescript(SCHEMA)
+    url = database_url or os.getenv("DATABASE_URL") or f"sqlite:///{root / 'db.sqlite'}"
+    pg = url.startswith("postgresql")
+    if not dev and not database_url and not pg: raise RuntimeError("Production needs a PostgreSQL DATABASE_URL")
+    engine = create_engine(url, isolation_level="AUTOCOMMIT", pool_pre_ping=True)
+    if not pg: Base.metadata.create_all(engine)  # PostgreSQL schema comes from Alembic
 
     def q(sql, *a):
-        if "db" not in g:
-            g.db = sqlite3.connect(root / "db.sqlite", isolation_level=None)
-            g.db.row_factory = sqlite3.Row
-        return g.db.execute(sql, a)
+        if "db" not in g: g.db = engine.connect()
+        n = iter(range(len(a)))
+        return Result(g.db.execute(text(re.sub(r"\?", lambda _: f":p{next(n)}", sql)), {f"p{i}": v for i, v in enumerate(a)}))
     @app.teardown_appcontext
     def close(_):
         if "db" in g: g.pop("db").close()
 
+    local_locks = {1: threading.RLock(), 2: threading.RLock()}
+    @contextmanager
+    def lock(space, key):
+        if not pg:
+            with local_locks[space]: yield
+            return
+        q("select pg_advisory_lock(?,?)", space, key)
+        try: yield
+        finally: q("select pg_advisory_unlock(?,?)", space, key)
     def mac(prev, *f):
         return hmac.new(secret.encode(), json.dumps([prev, *f]).encode(), "sha256").hexdigest()
     def log(doc, actor, event):
-        q("begin immediate")
-        last = q("select hash from audit where doc_id=? order by id desc", doc["id"]).fetchone()
-        prev, ts = last[0] if last else "", time.time()
-        f = (doc["org_id"], doc["id"], actor, event, ts, doc["sha"])
-        q("insert into audit(org_id,doc_id,actor,event,ts,doc_sha,prev,hash) values(?,?,?,?,?,?,?,?)", *f, prev, mac(prev, *f))
-        n = q("select count(*) from audit where doc_id=?", doc["id"]).fetchone()[0]
-        with anchors.open("a") as a: a.write(f"{doc['id']} {n} {mac(prev, *f)}\n")
-        q("commit")
+        with lock(2, doc["id"]):
+            last = q("select hash from audit where doc_id=? order by id desc", doc["id"]).fetchone()
+            prev, ts = last[0] if last else "", time.time()
+            f = (doc["org_id"], doc["id"], actor, event, ts, doc["sha"])
+            q("insert into audit(org_id,doc_id,actor,event,ts,doc_sha,prev,hash) values(?,?,?,?,?,?,?,?)", *f, prev, mac(prev, *f))
+            n = q("select count(*) from audit where doc_id=?", doc["id"]).fetchone()[0]
+            with anchors.open("a") as a: a.write(f"{doc['id']} {n} {mac(prev, *f)}\n")
+            
     anchors = Path(os.getenv("AUDIT_ANCHOR") or root / "anchors.log")
     def intact(rows, doc_id):
         seen = [l.split() for l in anchors.read_text().splitlines()] if anchors.exists() else []
@@ -147,14 +163,14 @@ def create_app(data="instance", secret=None, dev=None, redis_client=None):
             if f["action"] == "register":
                 if u or len(pw) < 10 or "@" not in email: flash("Use a new email and a password of 10+ characters.")
                 else:
-                    org = q("insert into orgs(name) values(?)", f.get("org") or email).lastrowid
-                    uid = q("insert into users(email,pw,org_id,role) values(?,?,?,'owner')", email, generate_password_hash(pw), org).lastrowid
+                    org = q("insert into orgs(name) values(?) returning id", f.get("org") or email).fetchone()[0]
+                    uid = q("insert into users(email,pw,org_id,role) values(?,?,?,'owner') returning id", email, generate_password_hash(pw), org).fetchone()[0]
                     session.clear(); session.permanent = True; session["uid"] = uid
             elif u and check_password_hash(u["pw"], pw): session.clear(); session.permanent = True; session["uid"] = u["id"]
             else: flash("Invalid email or password.")
             return redirect("/")
         if not session.get("uid"): return page("login")
-        if not q("select 1 from users where id=? and org_id!=0", session["uid"]).fetchone(): session.clear(); return redirect("/")
+        if not q("select 1 from users where id=? and org_id is not null", session["uid"]).fetchone(): session.clear(); return redirect("/")
         u = user()
         return page("dash", keys=q("select * from api_keys where org_id=? and revoked=0", u["org_id"]).fetchall(), templates=TEMPLATES, fields=FIELDS, u=u,
                     org=q("select name from orgs where id=?", u["org_id"]).fetchone()[0],
@@ -174,7 +190,7 @@ def create_app(data="instance", secret=None, dev=None, redis_client=None):
 
     def save(u, title, raw, event):
         path = root / f"{uuid.uuid4().hex}.pdf"; put(path, raw)
-        i = q("insert into docs(org_id,title,path,sha,mode) values(?,?,?,?,'sequential')", u["org_id"], title[:100], str(path), sha(raw)).lastrowid
+        i = q("insert into docs(org_id,title,path,sha,mode) values(?,?,?,?,'sequential') returning id", u["org_id"], title[:100], str(path), sha(raw)).fetchone()[0]
         log(own(i)[0], u["email"], event); return redirect(f"/doc/{i}")
 
     @app.post("/template")
@@ -192,7 +208,7 @@ def create_app(data="instance", secret=None, dev=None, redis_client=None):
             q("update orgs set name=? where id=?", f["name"].strip()[:100], u["org_id"])
         elif action == "remove":
             if f.get("uid") != str(u["id"]):
-                q("update users set org_id=0,pw='' where id=? and org_id=?", f.get("uid"), u["org_id"])
+                q("update users set org_id=null,pw='' where id=? and org_id=?", f.get("uid", type=int), u["org_id"])
         elif action == "add":
             email, pw, role = f.get("email", "").strip().lower(), f.get("password", ""), f.get("role")
             old = q("select * from users where email=?", email).fetchone()
@@ -228,7 +244,7 @@ def create_app(data="instance", secret=None, dev=None, redis_client=None):
     def keys():
         u = user(True)
         if request.form.get("revoke"):
-            q("update api_keys set revoked=1 where id=? and org_id=?", request.form["revoke"], u["org_id"])
+            q("update api_keys set revoked=1 where id=? and org_id=?", request.form.get("revoke", type=int), u["org_id"])
         else:
             k = "sk_" + secrets.token_urlsafe(32)
             q("insert into api_keys(org_id,hash,prefix) values(?,?,?)", u["org_id"], sha(k.encode()), k[:8])
@@ -257,7 +273,7 @@ def create_app(data="instance", secret=None, dev=None, redis_client=None):
             r = PdfReader(io.BytesIO(raw)); assert title and raw.startswith(b"%PDF-") and not r.is_encrypted and len(r.pages)
         except Exception: abort(400, "title and a readable, unencrypted pdf are required")
         path = root / f"{uuid.uuid4().hex}.pdf"; put(path, raw)
-        i = q("insert into docs(org_id,title,path,sha,mode) values(?,?,?,?,'sequential')", org, title, str(path), sha(raw)).lastrowid
+        i = q("insert into docs(org_id,title,path,sha,mode) values(?,?,?,?,'sequential') returning id", org, title, str(path), sha(raw)).fetchone()[0]
         d = q("select * from docs where id=?", i).fetchone(); log(d, "api", "document_uploaded")
         return {"data": view(d)}, 201
 
@@ -281,9 +297,18 @@ def create_app(data="instance", secret=None, dev=None, redis_client=None):
     @app.post("/api/v1/documents/<int:i>/cancel")
     def api_cancel(i):
         d = api_doc(i)
-        if not q("update docs set status='cancelled' where id=? and status in ('draft','pending','partially_signed','expired')", i).rowcount: abort(409, "cannot cancel")
+        with lock(1, i): done = q("update docs set status='cancelled' where id=? and status in ('draft','pending','partially_signed','expired')", i).rowcount
+        if not done: abort(409, "cannot cancel")
         q("update recipients set token=null where doc_id=?", i); log(d, "api", "cancelled")
         return {"data": {"id": i, "status": "cancelled"}}
+
+    @app.get("/ready")
+    def ready():
+        try:
+            q("select 1")
+            if redis_client: redis_client.ping()
+        except Exception: return {"status": "unavailable"}, 503
+        return {"status": "ready"}
 
     @app.get("/health")
     def health():
@@ -316,9 +341,10 @@ def create_app(data="instance", secret=None, dev=None, redis_client=None):
     def doc(i):
         d, u = own(i, request.method == "POST")
         if request.method == "POST":
-            rid = request.form.get("rid")
+            rid = request.form.get("rid", type=int)
             if request.form.get("action") == "cancel":
-                if q("update docs set status='cancelled' where id=? and status in ('draft','pending','partially_signed','expired')", i).rowcount:
+                with lock(1, i): done = q("update docs set status='cancelled' where id=? and status in ('draft','pending','partially_signed','expired')", i).rowcount
+                if done:
                     q("update recipients set token=null where doc_id=?", i); log(d, u["email"], "cancelled")
             elif rid and d["status"] in (*OPEN, "expired"):
                 r = q("select * from recipients where id=? and doc_id=? and status='pending'", rid, i).fetchone() or abort(404)
@@ -357,7 +383,7 @@ def create_app(data="instance", secret=None, dev=None, redis_client=None):
     @app.post("/doc/<int:i>/place")
     def place(i):
         d, u = own(i, True); f = request.form
-        r = q("select * from recipients where id=? and doc_id=? and status='pending'", f.get("rid"), i).fetchone() or abort(404)
+        r = q("select * from recipients where id=? and doc_id=? and status='pending'", f.get("rid", type=int), i).fetchone() or abort(404)
         if d["status"] not in OPEN: abort(409)
         pages = PdfReader(io.BytesIO(get(d["path"]))).pages
         try:
@@ -365,7 +391,7 @@ def create_app(data="instance", secret=None, dev=None, redis_client=None):
             pg = pages[n - 1]; box = pg.mediabox
             assert not pg.rotation and box.left <= x and box.bottom <= y and w >= 20 and h >= 10 and x + w <= box.right and y + h <= box.top
         except Exception: flash("That box does not fit on an unrotated page of this PDF."); return redirect(f"/doc/{i}")
-        q("insert or replace into placements values(?,?,?,?,?,?)", r["id"], n, x, y, w, h)
+        q("insert into placements values(?,?,?,?,?,?) on conflict(recipient_id) do update set page=excluded.page,x=excluded.x,y=excluded.y,w=excluded.w,h=excluded.h", r["id"], n, x, y, w, h)
         log(d, u["email"], f"signature_placed:{r['email']}:page{n}:{x},{y},{w},{h}"); return redirect(f"/doc/{i}")
 
     def finish(d):
@@ -406,7 +432,8 @@ def create_app(data="instance", secret=None, dev=None, redis_client=None):
 
     @app.route("/sign", methods=["GET", "POST"])
     def sign():
-        with signing_lock: return do_sign()
+        r = q("select doc_id from recipients where id=?", session.get("rid")).fetchone() or abort(403)
+        with lock(1, r["doc_id"]): return do_sign()
     def do_sign():
         r = q("select * from recipients where id=?", session.get("rid")).fetchone() or abort(403)
         d = q("select * from docs where id=?", r["doc_id"]).fetchone()

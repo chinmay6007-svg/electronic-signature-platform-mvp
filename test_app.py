@@ -102,9 +102,10 @@ def test_form_fill(tmp_path):
     assert f["name"]["/V"] == "Asha" and f["agreed"]["/V"] != "/Off"
 
 def test_audit_truncation(tmp_path):
-    import sqlite3
     app, o, _ = start(tmp_path, "parallel")
-    with sqlite3.connect(tmp_path / "db.sqlite") as c: c.execute("delete from audit where id=(select max(id) from audit)")
+    import os
+    from sqlalchemy import create_engine, text
+    with create_engine(os.getenv("DATABASE_URL") or f"sqlite:///{tmp_path / 'db.sqlite'}").begin() as c: c.execute(text("delete from audit where id=(select max(id) from audit)"))
     assert "BROKEN" in o.get("/doc/1").text
 
 def test_placement(tmp_path):
@@ -117,10 +118,11 @@ def test_placement(tmp_path):
     assert len(pages) == 2 and "Signer" in pages[0].extract_text()
 
 def test_production_config(tmp_path, monkeypatch):
-    import pytest
+    import os, pytest
     with pytest.raises(RuntimeError): create_app(tmp_path, "short", dev=False)
     monkeypatch.setenv("PUBLIC_BASE_URL", "https://sign.example.com"); monkeypatch.setenv("DATA_KEY", "A" * 43 + "=")
-    c = create_app(tmp_path, "k" * 32, dev=False).test_client()
+    import fakeredis
+    c = create_app(tmp_path, "k" * 32, dev=False, redis_client=fakeredis.FakeStrictRedis(), database_url=os.getenv("DATABASE_URL") or f"sqlite:///{tmp_path}/p.db").test_client()
     assert c.get("/health", base_url="https://evil.test").status_code == 400
     r = c.get("/health", base_url="https://sign.example.com")
     assert r.status_code == 200 and r.headers["X-Frame-Options"] == "DENY"
