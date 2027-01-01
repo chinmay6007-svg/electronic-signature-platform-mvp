@@ -67,3 +67,22 @@ def test_decline_partial_drawn(tmp_path):
     assert "partially_signed" in o.get("/doc/1").text
     c = app.test_client(); post(c, f"/s/{t[1]}"); post(c, "/sign", action="decline")
     assert "declined" in o.get("/doc/1").text
+
+def test_api(tmp_path):
+    app = create_app(tmp_path, "k", dev=True); o = owner(app); c = app.test_client()
+    key = re.search(r"sk_[\w-]+", post(o, "/keys").text)[0]; h = {"Authorization": f"Bearer {key}"}
+    assert c.get("/api/v1/documents").status_code == 401
+    r = c.post("/api/v1/documents", headers=h, data={"title": "A", "pdf": (io.BytesIO(pdf()), "a.pdf")})
+    assert r.status_code == 201
+    body = {"recipients": [{"name": "A", "email": "a@x.com"}]}
+    assert c.post("/api/v1/documents/1/send", headers=h, json=body).json["data"]["signing_links"]
+    assert c.post("/api/v1/documents/1/send", headers=h, json=body).status_code == 409
+    assert c.get("/api/v1/documents/1", headers=h).json["data"]["status"] == "pending"
+    other = owner(app, "z@x.com"); k2 = re.search(r"sk_[\w-]+", post(other, "/keys").text)[0]
+    assert c.get("/api/v1/documents/1", headers={"Authorization": f"Bearer {k2}"}).status_code == 404
+    assert c.post("/api/v1/documents/1/cancel", headers=h).status_code == 200
+    post(o, "/keys", revoke="1"); assert c.get("/api/v1/documents", headers=h).status_code == 401
+
+def test_rate_limit(tmp_path):
+    c = create_app(tmp_path, "k", dev=True).test_client()
+    assert [c.get("/api/v1/documents").status_code for _ in range(61)][-1] == 429

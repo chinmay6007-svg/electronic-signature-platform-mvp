@@ -5,10 +5,12 @@ from flask import Flask, abort, flash, g, redirect, render_template, request, se
 from pypdf import PdfReader, PdfWriter
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas
+from werkzeug.exceptions import HTTPException
 from werkzeug.security import check_password_hash, generate_password_hash
 
 SCHEMA = """
 create table if not exists users(id integer primary key,email text unique not null,pw text not null,org_id int not null,role text not null check(role in('owner','viewer')));
+create table if not exists api_keys(id integer primary key,org_id int not null,hash text unique not null,prefix text,revoked int default 0);
 create table if not exists orgs(id integer primary key,name text not null);
 create table if not exists docs(id integer primary key,org_id int not null,title text,path text,sha text,mode text,status text default 'draft');
 create table if not exists recipients(id integer primary key,doc_id int not null,name text,email text,pos int,status text default 'pending',token text,expires real,sig blob,kind text,signed real);
@@ -58,8 +60,20 @@ def create_app(data="instance", secret=None, dev=None):
             prev = r["hash"]
         return True
 
+    hits = {}
+    @app.before_request
+    def limit():
+        if request.path.startswith("/api/") or (request.path == "/" and request.method == "POST"):
+            key, now = request.remote_addr, time.time()
+            hits[key] = [t for t in hits.get(key, []) if now - t < 60] + [now]
+            if len(hits[key]) > 60: abort(429)
+    @app.errorhandler(HTTPException)
+    def errors(e):
+        return ({"error": e.description}, e.code) if request.path.startswith("/api/") else e
+
     @app.before_request
     def csrf():
+        if request.path.startswith("/api/"): return
         session.setdefault("csrf", secrets.token_hex(16))
         if request.method == "POST" and not hmac.compare_digest(request.form.get("csrf", "").encode(), session["csrf"].encode()):
             abort(400)
@@ -96,7 +110,7 @@ def create_app(data="instance", secret=None, dev=None):
         if not session.get("uid"): return page("login")
         if not q("select 1 from users where id=? and org_id!=0", session["uid"]).fetchone(): session.clear(); return redirect("/")
         u = user()
-        return page("dash", templates=TEMPLATES, fields=FIELDS, u=u,
+        return page("dash", keys=q("select * from api_keys where org_id=? and revoked=0", u["org_id"]).fetchall(), templates=TEMPLATES, fields=FIELDS, u=u,
                     org=q("select name from orgs where id=?", u["org_id"]).fetchone()[0],
                     members=q("select * from users where org_id=?", u["org_id"]).fetchall(), docs=q("select * from docs where org_id=? order by id desc", u["org_id"]).fetchall(),
                     stats=q("select status,count(*) n from docs where org_id=? group by status", u["org_id"]).fetchall())
@@ -152,7 +166,82 @@ def create_app(data="instance", secret=None, dev=None):
         t = secrets.token_urlsafe(32)
         q("update recipients set token=?,expires=? where id=?", sha(t.encode()), time.time() + 86400 * 3, r["id"])
         log(d, actor, f"link_issued:{r['email']}")
-        flash(f"Signing link for {r['email']} (share privately): {request.host_url}s/{t}")
+        url = f"{request.host_url}s/{t}"
+        if not request.path.startswith("/api/"): flash(f"Signing link for {r['email']} (share privately): {url}")
+        return {"email": r["email"], "url": url}
+
+    def send(d, people, mode, actor):
+        q("update docs set mode=?,status='pending' where id=?", mode, d["id"])
+        for n, (name, email) in enumerate(people):
+            q("insert into recipients(doc_id,name,email,pos) values(?,?,?,?)", d["id"], name[:80], email.lower(), n)
+        log(d, actor, f"request_created:{mode}")
+        rows = q("select * from recipients where doc_id=? order by pos", d["id"]).fetchall()
+        return [invite(d, r, actor) for r in rows[: None if mode == "parallel" else 1]]
+
+    @app.post("/keys")
+    def keys():
+        u = user(True)
+        if request.form.get("revoke"):
+            q("update api_keys set revoked=1 where id=? and org_id=?", request.form["revoke"], u["org_id"])
+        else:
+            k = "sk_" + secrets.token_urlsafe(32)
+            q("insert into api_keys(org_id,hash,prefix) values(?,?,?)", u["org_id"], sha(k.encode()), k[:8])
+            flash(f"New API key (shown once): {k}")
+        return redirect("/")
+
+    def api_org():
+        k = request.headers.get("Authorization", "").removeprefix("Bearer ")
+        row = q("select org_id from api_keys where hash=? and revoked=0", sha(k.encode())).fetchone()
+        return row[0] if row else abort(401)
+    def api_doc(i):
+        return q("select * from docs where id=? and org_id=?", i, api_org()).fetchone() or abort(404)
+    def view(d):
+        return {k: d[k] for k in ("id", "title", "status", "mode", "sha")}
+
+    @app.route("/api/v1/documents", methods=["GET", "POST"])
+    def api_docs():
+        org = api_org()
+        if request.method == "GET":
+            n = max(request.args.get("page", 1, type=int), 1)
+            rows = q("select * from docs where org_id=? order by id desc limit 20 offset ?", org, (n - 1) * 20).fetchall()
+            return {"data": [view(d) for d in rows], "page": n}
+        file, title = request.files.get("pdf"), request.form.get("title", "").strip()[:100]
+        raw = file.read() if file else b""
+        try:
+            r = PdfReader(io.BytesIO(raw)); assert title and raw.startswith(b"%PDF-") and not r.is_encrypted and len(r.pages)
+        except Exception: abort(400, "title and a readable, unencrypted pdf are required")
+        path = root / f"{uuid.uuid4().hex}.pdf"; path.write_bytes(raw)
+        i = q("insert into docs(org_id,title,path,sha,mode) values(?,?,?,?,'sequential')", org, title, str(path), sha(raw)).lastrowid
+        d = q("select * from docs where id=?", i).fetchone(); log(d, "api", "document_uploaded")
+        return {"data": view(d)}, 201
+
+    @app.get("/api/v1/documents/<int:i>")
+    def api_get(i):
+        d = api_doc(i)
+        people = q("select name,email,status,pos from recipients where doc_id=? order by pos", i).fetchall()
+        return {"data": view(d) | {"recipients": [dict(r) for r in people]}}
+
+    @app.post("/api/v1/documents/<int:i>/send")
+    def api_send(i):
+        d = api_doc(i); body = request.get_json(silent=True)
+        try:
+            people = [(p["name"].strip(), p["email"].strip()) for p in body["recipients"]]
+            mode = body.get("mode", "sequential")
+            assert 0 < len(people) <= 20 and all(n and "@" in e for n, e in people) and mode in ("sequential", "parallel")
+        except Exception: abort(400, "recipients [{name,email}] (1-20) and a valid mode are required")
+        if d["status"] != "draft": abort(409, "document is not a draft")
+        return {"data": {"signing_links": send(d, people, mode, "api")}}
+
+    @app.post("/api/v1/documents/<int:i>/cancel")
+    def api_cancel(i):
+        d = api_doc(i)
+        if not q("update docs set status='cancelled' where id=? and status in ('draft','pending','partially_signed','expired')", i).rowcount: abort(409, "cannot cancel")
+        q("update recipients set token=null where doc_id=?", i); log(d, "api", "cancelled")
+        return {"data": {"id": i, "status": "cancelled"}}
+
+    @app.get("/health")
+    def health():
+        q("select 1"); return {"status": "ok"}
 
     @app.route("/doc/<int:i>", methods=["GET", "POST"])
     def doc(i):
@@ -172,12 +261,7 @@ def create_app(data="instance", secret=None, dev=None):
                 people = [[p.strip() for p in line.split(",", 1)] for line in request.form["people"].splitlines() if "," in line]
                 if not people: flash("Add one 'Name, email' per line."); return redirect(request.path)
                 mode = "parallel" if request.form.get("mode") == "parallel" else "sequential"
-                q("update docs set mode=?,status='pending' where id=?", mode, i)
-                for n, (name, email) in enumerate(people):
-                    q("insert into recipients(doc_id,name,email,pos) values(?,?,?,?)", i, name[:80], email.lower(), n)
-                log(d, u["email"], f"request_created:{mode}")
-                for r in q("select * from recipients where doc_id=? order by pos", i).fetchall()[: None if mode == "parallel" else 1]:
-                    invite(d, r, u["email"])
+                send(d, people, mode, u["email"])
             return redirect(request.path)
         events = q("select * from audit where doc_id=? order by id", i).fetchall()
         return page("doc", u=u, d=d, people=q("select * from recipients where doc_id=? order by pos", i).fetchall(), events=events, ok=intact(events))

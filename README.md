@@ -16,9 +16,18 @@ Implemented and tested: owner and viewer roles, member add and remove, admin ove
 certificate, organization isolation, CSRF rejection, audit chain check.
 Implemented, not tested: organization rename, reminders (new link), reactivating an expired document.
 Mocked: email delivery (the owner copies the link from the screen; for sequential signing, presses "New link" for the next signer).
-Not implemented: Aadhaar eSign (needs an authorized provider), SMS OTP, AcroForm field filling, REST API, OpenAPI, webhooks,
-billing/trial, automatic reminders, multiple organizations per user, rate limiting, PostgreSQL, migrations, Docker, CI, full docs set.
+Not implemented: Aadhaar eSign (needs an authorized provider), SMS OTP, AcroForm field filling, OpenAPI, webhooks,
+billing/trial, automatic reminders, multiple organizations per user, PostgreSQL, migrations, Docker Compose, full docs set.
 
 ## Security limits
-No rate limiting or email verification. The audit HMAC chain detects edits but not removal of the latest entries.
+Rate limiting is in memory, per process. No email verification. The audit HMAC chain detects edits but not removal of the latest entries.
 Drawn and typed signatures are not Aadhaar eSign or certificate-based digital signatures.
+
+## REST API
+Create a key on the dashboard, send `Authorization: Bearer <key>`.
+- `GET /api/v1/documents?page=1`, `POST` same path (multipart `title`, `pdf`)
+- `GET /api/v1/documents/<id>`
+- `POST /api/v1/documents/<id>/send` with `{"mode":"parallel","recipients":[{"name":"A","email":"a@x.com"}]}`
+- `POST /api/v1/documents/<id>/cancel`
+
+Dockerfile and CI workflow are included but have not been run. Set `SECRET_KEY`, mount `/app/instance`, use HTTPS.
