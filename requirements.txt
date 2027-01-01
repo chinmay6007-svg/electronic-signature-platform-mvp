@@ -10,3 +10,4 @@ fakeredis
 sqlalchemy
 alembic
 psycopg[binary]
+boto3

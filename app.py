@@ -8,6 +8,8 @@ from reportlab.pdfgen import canvas
 from urllib.parse import urlsplit
 from werkzeug.middleware.proxy_fix import ProxyFix
 import redis
+import boto3
+from botocore.exceptions import ClientError
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from contextlib import contextmanager
 from sqlalchemy import create_engine, text
@@ -50,16 +52,51 @@ def create_app(data="instance", secret=None, dev=None, redis_client=None, databa
     key64 = os.getenv("DATA_KEY")
     if not dev and not key64: raise RuntimeError("Production needs DATA_KEY (base64, 32 bytes)")
     box = AESGCM(base64.b64decode(key64)) if key64 else None
+    r2_account = os.getenv("R2_ACCOUNT_ID")
+    r2_key = os.getenv("R2_ACCESS_KEY_ID")
+    r2_secret = os.getenv("R2_SECRET_ACCESS_KEY")
+    r2_bucket = os.getenv("R2_BUCKET")
+    r2 = None
+    if all((r2_account, r2_key, r2_secret, r2_bucket)):
+        r2 = boto3.client("s3",
+            endpoint_url=f"https://{r2_account}.r2.cloudflarestorage.com",
+            aws_access_key_id=r2_key, aws_secret_access_key=r2_secret,
+            region_name="auto")
+    if not dev and r2 is None:
+        raise RuntimeError("Production needs all four R2 settings")
+
+    def object_key(path):
+        return Path(str(path)).name
+
     def put(path, raw):
-        path = Path(path)
+        name = object_key(path)
         if box:
-            nonce = os.urandom(12); raw = b"ENC1" + nonce + box.encrypt(nonce, raw, path.name.encode())
-        path.write_bytes(raw)
+            nonce = os.urandom(12)
+            raw = b"ENC1" + nonce + box.encrypt(nonce, raw, name.encode())
+        if r2:
+            r2.put_object(Bucket=r2_bucket, Key=name, Body=raw)
+        else:
+            Path(path).write_bytes(raw)
+
     def get(path):
-        path = Path(path); raw = path.read_bytes()
-        if not raw.startswith(b"ENC1"): return raw  # files stored before encryption was enabled
+        name = object_key(path)
+        if r2:
+            raw = r2.get_object(Bucket=r2_bucket, Key=name)["Body"].read()
+        else:
+            raw = Path(path).read_bytes()
+        if not raw.startswith(b"ENC1"): return raw
         if not box: raise RuntimeError("DATA_KEY missing")
-        return box.decrypt(raw[4:16], raw[16:], path.name.encode())
+        return box.decrypt(raw[4:16], raw[16:], name.encode())
+
+    def exists(path):
+        if not r2: return Path(path).exists()
+        try:
+            r2.head_object(Bucket=r2_bucket, Key=object_key(path))
+            return True
+        except ClientError as e:
+            if e.response.get("Error", {}).get("Code") in ("404", "NoSuchKey", "NotFound"):
+                return False
+            raise
     if redis_client is None and os.getenv("REDIS_URL"): redis_client = redis.from_url(os.getenv("REDIS_URL"), socket_timeout=2)
     if not dev and redis_client is None: raise RuntimeError("Production needs REDIS_URL")
     @app.after_request
@@ -97,17 +134,50 @@ def create_app(data="instance", secret=None, dev=None, redis_client=None, databa
     def log(doc, actor, event):
         with lock(2, doc["id"]):
             last = q("select hash from audit where doc_id=? order by id desc", doc["id"]).fetchone()
+            count = q("select count(*) from audit where doc_id=?", doc["id"]).fetchone()[0]
+            checkpoint = read_checkpoint(doc["id"])
+            if count:
+                if not checkpoint or checkpoint["count"] != count or checkpoint["hash"] != last[0]:
+                    raise RuntimeError("Audit checkpoint mismatch; refusing to extend audit chain")
+            elif checkpoint:
+                raise RuntimeError("Unexpected audit checkpoint for empty audit chain")
             prev, ts = last[0] if last else "", time.time()
             f = (doc["org_id"], doc["id"], actor, event, ts, doc["sha"])
-            q("insert into audit(org_id,doc_id,actor,event,ts,doc_sha,prev,hash) values(?,?,?,?,?,?,?,?)", *f, prev, mac(prev, *f))
-            n = q("select count(*) from audit where doc_id=?", doc["id"]).fetchone()[0]
-            with anchors.open("a") as a: a.write(f"{doc['id']} {n} {mac(prev, *f)}\n")
-            
+            digest = mac(prev, *f)
+            q("insert into audit(org_id,doc_id,actor,event,ts,doc_sha,prev,hash) values(?,?,?,?,?,?,?,?)", *f, prev, digest)
+            write_checkpoint(doc["id"], count + 1, digest)
+
     anchors = Path(os.getenv("AUDIT_ANCHOR") or root / "anchors.log")
-    def intact(rows, doc_id):
+
+    def write_checkpoint(doc_id, count, latest_hash):
+        if r2:
+            payload = json.dumps({"count": count, "hash": latest_hash}).encode()
+            r2.put_object(Bucket=r2_bucket, Key=f"audit-checkpoints/{doc_id}.json",
+                          Body=payload, ContentType="application/json")
+        else:
+            with anchors.open("a") as a:
+                a.write(f"{doc_id} {count} {latest_hash}\n")
+
+    def read_checkpoint(doc_id):
+        if r2:
+            try:
+                body = r2.get_object(Bucket=r2_bucket,
+                    Key=f"audit-checkpoints/{doc_id}.json")["Body"].read()
+                return json.loads(body)
+            except ClientError as e:
+                if e.response.get("Error", {}).get("Code") in ("404", "NoSuchKey", "NotFound"):
+                    return None
+                raise
         seen = [l.split() for l in anchors.read_text().splitlines()] if anchors.exists() else []
         last = next((a for a in reversed(seen) if a[0] == str(doc_id)), None)
-        if last and (len(rows) != int(last[1]) or not rows or rows[-1]["hash"] != last[2]): return False
+        return {"count": int(last[1]), "hash": last[2]} if last else None
+
+    def intact(rows, doc_id):
+        last = read_checkpoint(doc_id)
+        if not last: return False
+        if len(rows) != last["count"]: return False
+        if rows and rows[-1]["hash"] != last["hash"]: return False
+        if not rows and last["count"] != 0: return False
         prev = ""
         for r in rows:
             f = [r[k] for k in ("org_id", "doc_id", "actor", "event", "ts", "doc_sha")]
@@ -189,7 +259,9 @@ def create_app(data="instance", secret=None, dev=None, redis_client=None, databa
         return save(u, request.form["title"], raw, "document_uploaded")
 
     def save(u, title, raw, event):
-        path = root / f"{uuid.uuid4().hex}.pdf"; put(path, raw)
+        name = f"{uuid.uuid4().hex}.pdf"
+        path = name if r2 else root / name
+        put(path, raw)
         i = q("insert into docs(org_id,title,path,sha,mode) values(?,?,?,?,'sequential') returning id", u["org_id"], title[:100], str(path), sha(raw)).fetchone()[0]
         log(own(i)[0], u["email"], event); return redirect(f"/doc/{i}")
 
@@ -419,7 +491,7 @@ def create_app(data="instance", secret=None, dev=None, redis_client=None, databa
             d = q("select * from docs where id=?", i).fetchone(); who = r["email"]
         else: d, u = own(i); who = u["email"]
         ext = {"original": "", "signed": ".signed", "certificate": ".cert"}.get(kind)
-        if ext is None or not Path(d["path"] + ext).exists(): abort(404)
+        if ext is None or not exists(d["path"] + ext): abort(404)
         log(d, who, f"downloaded:{kind}")
         return send_file(io.BytesIO(get(d["path"] + ext)), mimetype="application/pdf", as_attachment=True, download_name=f"{kind}-{i}.pdf")
 

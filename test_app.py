@@ -121,6 +121,7 @@ def test_production_config(tmp_path, monkeypatch):
     import os, pytest
     with pytest.raises(RuntimeError): create_app(tmp_path, "short", dev=False)
     monkeypatch.setenv("PUBLIC_BASE_URL", "https://sign.example.com"); monkeypatch.setenv("DATA_KEY", "A" * 43 + "=")
+    monkeypatch.setenv("R2_ACCOUNT_ID", "test"); monkeypatch.setenv("R2_ACCESS_KEY_ID", "test"); monkeypatch.setenv("R2_SECRET_ACCESS_KEY", "test"); monkeypatch.setenv("R2_BUCKET", "test")
     import fakeredis
     c = create_app(tmp_path, "k" * 32, dev=False, redis_client=fakeredis.FakeStrictRedis(), database_url=os.getenv("DATABASE_URL") or f"sqlite:///{tmp_path}/p.db").test_client()
     assert c.get("/health", base_url="https://evil.test").status_code == 400
