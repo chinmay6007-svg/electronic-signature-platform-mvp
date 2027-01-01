@@ -6,7 +6,7 @@ SignDesk V7 is a Flask-based electronic-signature MVP supporting document upload
 
 ## Features
 
-- Owner and viewer roles.
+- Admin, owner and viewer accounts; link-based recipients.
 - Sequential and parallel recipient signing.
 - Typed and drawn signatures.
 - Coordinate-based signature placement.
@@ -16,6 +16,14 @@ SignDesk V7 is a Flask-based electronic-signature MVP supporting document upload
 - REST API subset.
 - AES-256-GCM encryption for newly stored PDF objects.
 - PostgreSQL, Redis and Cloudflare R2 production integrations.
+
+## Added features and demos
+
+- Roles: admin (members and documents), owner (documents), viewer (read only), recipient (signing link only).
+- Trial and usage limits (`TRIAL_DAYS`, `TRIAL_DOC_LIMIT`, `PAID_DOC_LIMIT`) and dashboard usage figures.
+- Automatic reminders: run `flask --app app:create_app send-reminders` from a scheduler such as cron. Needs `PUBLIC_BASE_URL` and SMTP.
+- Demo only (`DEV_MODE=1 DEMO_MODE=1`): OTP printed to the server log, mock eSign and mock checkout. No SMS, Aadhaar eSign or payment takes place.
+- An older local SQLite database must be moved aside before running this version.
 
 ## Technology Stack
 
@@ -114,8 +122,8 @@ See the `docs/` directory:
 
 - Signing links are emailed when `SMTP_HOST`, `SMTP_USER` and `SMTP_PASSWORD` are set (optional: `SMTP_PORT`, `SMTP_FROM`); owners also see links on screen.
 - Full recipient account management is not implemented.
-- SMS OTP, Aadhaar eSign provider integration are not implemented.
-- Automatic reminders, billing, subscriptions and analytics are not implemented.
+- Real SMS OTP and Aadhaar eSign provider integration are not implemented.
+- A billing provider and real payments are not implemented.
 - Automatic PDF signature-field detection is not implemented.
 - Full production deployment, disaster recovery and independent penetration testing remain outstanding.
 

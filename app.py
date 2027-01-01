@@ -36,6 +36,7 @@ FIELDS = ("recipient", "organization", "date", "title", "reference")
 sha = lambda b: hashlib.sha256(b).hexdigest()
 
 from mailer import send_link
+from flask import has_request_context
 
 def create_app(data="instance", secret=None, dev=None, redis_client=None, database_url=None):
     app = Flask(__name__)
@@ -270,7 +271,7 @@ def create_app(data="instance", secret=None, dev=None, redis_client=None, databa
     def sweep(): expire()
     def user(write=False):
         u = q("select * from users where id=?", session.get("uid")).fetchone()
-        if not u or not u["org_id"] or (write and u["role"] != "owner"): abort(403)
+        if not u or not u["org_id"] or (write and u["role"] not in ("admin", "owner")): abort(403)
         return u
     def own(doc_id, write=False):
         u = user(write)
@@ -287,7 +288,7 @@ def create_app(data="instance", secret=None, dev=None, redis_client=None, databa
                 if u or len(pw) < 10 or "@" not in email: flash("Use a new email and a password of 10+ characters.")
                 else:
                     org = q("insert into orgs(name) values(?) returning id", f.get("org") or email).fetchone()[0]
-                    uid = q("insert into users(email,pw,org_id,role) values(?,?,?,'owner') returning id", email, generate_password_hash(pw), org).fetchone()[0]
+                    uid = q("insert into users(email,pw,org_id,role) values(?,?,?,'admin') returning id", email, generate_password_hash(pw), org).fetchone()[0]
                     session.clear(); session.permanent = True; session["uid"] = uid
             elif u and check_password_hash(u["pw"], pw): session.clear(); session.permanent = True; session["uid"] = u["id"]
             else: flash("Invalid email or password.")
@@ -295,7 +296,7 @@ def create_app(data="instance", secret=None, dev=None, redis_client=None, databa
         if not session.get("uid"): return page("login")
         if not q("select 1 from users where id=? and org_id is not null", session["uid"]).fetchone(): session.clear(); return redirect("/")
         u = user()
-        return page("dash", keys=q("select * from api_keys where org_id=? and revoked=0", u["org_id"]).fetchall(), templates=TEMPLATES, fields=FIELDS, u=u,
+        return page("dash", usage=usage(u["org_id"]), demo=demo, keys=q("select * from api_keys where org_id=? and revoked=0", u["org_id"]).fetchall(), templates=TEMPLATES, fields=FIELDS, u=u,
                     org=q("select name from orgs where id=?", u["org_id"]).fetchone()[0],
                     members=q("select * from users where org_id=?", u["org_id"]).fetchall(), docs=q("select * from docs where org_id=? order by id desc", u["org_id"]).fetchall(),
                     stats=q("select status,count(*) n from docs where org_id=? group by status", u["org_id"]).fetchall())
@@ -311,7 +312,32 @@ def create_app(data="instance", secret=None, dev=None, redis_client=None, databa
         except Exception: flash("Not a readable, unencrypted PDF."); return redirect("/")
         return save(u, request.form["title"], raw, "document_uploaded")
 
+    demo = dev and os.getenv("DEMO_MODE") == "1"  # never active in production
+
+    def usage(org):
+        plan = q("select plan from orgs where id=?", org).fetchone()[0]
+        used = q("select count(*) from docs where org_id=?", org).fetchone()[0]
+        first = q("select min(ts) from audit where org_id=?", org).fetchone()[0]
+        limit = int(os.getenv("PAID_DOC_LIMIT", "500") if plan == "paid" else os.getenv("TRIAL_DOC_LIMIT", "20"))
+        ends = first + 86400 * int(os.getenv("TRIAL_DAYS", "14")) if first and plan != "paid" else None
+        signed = q("select count(*) from recipients r join docs d on d.id=r.doc_id where d.org_id=? and r.status='signed'", org).fetchone()[0]
+        waiting = q("select count(*) from recipients r join docs d on d.id=r.doc_id where d.org_id=? and r.status='pending' and d.status in ('pending','partially_signed')", org).fetchone()[0]
+        done = q("select count(*) from docs where org_id=? and status='completed'", org).fetchone()[0]
+        return {"plan": plan, "used": used, "limit": limit, "signed": signed, "waiting": waiting,
+                "rate": round(100 * done / used) if used else 0,
+                "days_left": max(0, int((ends - time.time()) // 86400)) if ends else None,
+                "blocked": used >= limit or bool(ends and time.time() > ends)}
+
+    @app.post("/billing/demo")
+    def demo_checkout():
+        u = user(True)
+        if not demo: abort(404)
+        if u["role"] != "admin": abort(403)
+        q("update orgs set plan='paid' where id=?", u["org_id"])
+        flash("DEMO checkout: plan set to paid. No payment was taken."); return redirect("/")
+
     def save(u, title, raw, event):
+        if usage(u["org_id"])["blocked"]: flash("Trial or plan limit reached."); return redirect("/")
         name = f"{uuid.uuid4().hex}.pdf"
         path = name if r2 else root / name
         put(path, raw)
@@ -329,6 +355,7 @@ def create_app(data="instance", secret=None, dev=None, redis_client=None, databa
     @app.post("/org")
     def org():
         u = user(True); f = request.form; action = f.get("action")
+        if u["role"] != "admin": abort(403)
         if action == "rename" and f.get("name", "").strip():
             q("update orgs set name=? where id=?", f["name"].strip()[:100], u["org_id"])
         elif action == "remove":
@@ -337,7 +364,7 @@ def create_app(data="instance", secret=None, dev=None, redis_client=None, databa
         elif action == "add":
             email, pw, role = f.get("email", "").strip().lower(), f.get("password", ""), f.get("role")
             old = q("select * from users where email=?", email).fetchone()
-            if "@" not in email or len(pw) < 10 or role not in ("owner", "viewer") or (old and old["org_id"]):
+            if "@" not in email or len(pw) < 10 or role not in ("admin", "owner", "viewer") or (old and old["org_id"]):
                 flash("Use an unused email, a 10+ character password and a valid role.")
             elif old: q("update users set org_id=?,role=?,pw=? where id=?", u["org_id"], role, generate_password_hash(pw), old["id"])
             else: q("insert into users(email,pw,org_id,role) values(?,?,?,?)", email, generate_password_hash(pw), u["org_id"], role)
@@ -356,8 +383,25 @@ def create_app(data="instance", secret=None, dev=None, redis_client=None, databa
         url = f"{base or request.host_url.rstrip('/')}/s/{t}"
         sent = send_link(r["email"], d["title"], url)
         if sent: log(d, "system", f"link_emailed:{r['email']}")
-        if actor != "system" and not request.path.startswith("/api/"): flash(f"Signing link for {r['email']} (share privately): {url}")
+        if actor != "system" and has_request_context() and not request.path.startswith("/api/"): flash(f"Signing link for {r['email']} (share privately): {url}")
         return {"email": r["email"], "url": url}
+
+    def send_reminders():
+        if not (base and os.getenv("SMTP_HOST")): raise RuntimeError("Set PUBLIC_BASE_URL and SMTP_* first")
+        now, sent = time.time(), 0
+        rows = q("select r.* from recipients r join docs d on d.id=r.doc_id where r.status='pending' and d.status in ('pending','partially_signed') and r.expires>? and r.expires<?", now, now + 86400 * 2).fetchall()
+        for r in rows:
+            with lock(1, r["doc_id"]):
+                d = q("select * from docs where id=?", r["doc_id"]).fetchone()
+                if d["status"] not in OPEN or q("select 1 from audit where doc_id=? and event=?", d["id"], f"auto_reminder:{r['email']}").fetchone(): continue
+                if not q("select 1 from recipients where id=? and status='pending'", r["id"]).fetchone(): continue
+                log(d, "system", f"auto_reminder:{r['email']}"); invite(d, r, "system"); sent += 1
+        return sent
+
+    @app.cli.command("send-reminders")
+    def send_reminders_command():
+        """Remind pending signers whose link expires within 48 hours."""
+        print(f"Sent {send_reminders()} reminders.")
 
     def send(d, people, mode, actor):
         q("update docs set mode=?,status='pending' where id=?", mode, d["id"])
@@ -399,6 +443,7 @@ def create_app(data="instance", secret=None, dev=None, redis_client=None, databa
         try:
             r = PdfReader(io.BytesIO(raw)); assert title and raw.startswith(b"%PDF-") and not r.is_encrypted and len(r.pages)
         except Exception: abort(400, "title and a readable, unencrypted pdf are required")
+        if usage(org)["blocked"]: abort(402, "trial or plan limit reached")
         path = root / f"{uuid.uuid4().hex}.pdf"; put(path, raw)
         i = q("insert into docs(org_id,title,path,sha,mode) values(?,?,?,?,'sequential') returning id", org, title, str(path), sha(raw)).fetchone()[0]
         d = q("select * from docs where id=?", i).fetchone(); log(d, "api", "document_uploaded")
@@ -812,7 +857,19 @@ def create_app(data="instance", secret=None, dev=None, redis_client=None, databa
         d = q("select * from docs where id=?", r["doc_id"]).fetchone()
         if r["status"] != "pending" or d["status"] not in OPEN or r["expires"] < time.time(): return page("done", status=r["status"])
         if d["mode"] == "sequential" and q("select 1 from recipients where doc_id=? and pos<? and status!='signed'", d["id"], r["pos"]).fetchone(): abort(403)
-        if request.method == "GET": return page("sign", d=d, r=r)
+        if demo and session.get("otp_ok") != r["id"]:
+            if request.method == "POST" and request.form.get("otp"):
+                if r["otp_tries"] < 5 and r["otp_expires"] and r["otp_expires"] > time.time():
+                    q("update recipients set otp_tries=otp_tries+1 where id=?", r["id"])
+                    if hmac.compare_digest(mac("otp", r["id"], request.form["otp"].strip()), r["otp_hash"]):
+                        session["otp_ok"] = r["id"]; log(d, r["email"], "otp_verified:demo"); return redirect("/sign")
+                flash("Wrong or expired code.")
+            elif not r["otp_expires"] or r["otp_expires"] < time.time():
+                code = f"{secrets.randbelow(10**6):06d}"
+                q("update recipients set otp_hash=?,otp_expires=?,otp_tries=0 where id=?", mac("otp", r["id"], code), time.time() + 300, r["id"])
+                print(f"DEMO OTP (no SMS sent) for {r['email']}: {code}", flush=True)
+            return page("otp")
+        if request.method == "GET": return page("sign", d=d, r=r, demo=demo)
         f = request.form
         if f.get("action") == "decline":
             q("update recipients set status='declined' where id=?", r["id"]); q("update docs set status='declined' where id=?", d["id"])
@@ -821,6 +878,8 @@ def create_app(data="instance", secret=None, dev=None, redis_client=None, databa
         try:
             if kind == "typed":
                 sig = f["typed"].strip()[:60].encode("latin-1")
+            elif kind == "mock" and demo and f["typed"].strip():
+                sig = ("MOCK, not Aadhaar eSign: " + f["typed"].strip()[:40]).encode("latin-1")
             elif kind == "drawn" and f["drawn"].startswith("data:image/png;base64,") and len(f["drawn"]) < 400000:
                 sig = base64.b64decode(f["drawn"].split(",")[1]); ImageReader(io.BytesIO(sig)).getRGBData()
         except Exception: sig = None

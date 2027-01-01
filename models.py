@@ -4,11 +4,11 @@ Base = declarative_base()
 def pk(): return Column(Integer, primary_key=True)
 def fk(t, **kw): return Column(Integer, ForeignKey(t + ".id", ondelete="RESTRICT"), index=True, **kw)
 class Org(Base):
-    __tablename__ = "orgs"; id = pk(); name = Column(Text, nullable=False)
+    __tablename__ = "orgs"; id = pk(); name = Column(Text, nullable=False); plan = Column(Text, nullable=False, server_default="trial")
 class User(Base):
     __tablename__ = "users"; id = pk(); email = Column(Text, unique=True, nullable=False); pw = Column(Text, nullable=False)
     org_id = fk("orgs"); role = Column(Text, nullable=False)
-    __table_args__ = (CheckConstraint("role in ('owner','viewer')", name="ck_users_role"),)
+    __table_args__ = (CheckConstraint("role in ('admin','owner','viewer')", name="ck_users_role"),)
 class ApiKey(Base):
     __tablename__ = "api_keys"; id = pk(); org_id = fk("orgs", nullable=False); hash = Column(Text, unique=True, nullable=False)
     prefix = Column(Text); revoked = Column(Integer, server_default="0")
@@ -20,6 +20,7 @@ class Recipient(Base):
     __tablename__ = "recipients"; id = pk(); doc_id = fk("docs", nullable=False); name = Column(Text); email = Column(Text); pos = Column(Integer)
     status = Column(Text, server_default="pending"); token = Column(Text, index=True); expires = Column(Double); sig = Column(LargeBinary)
     kind = Column(Text); signed = Column(Double)
+    otp_hash = Column(Text); otp_expires = Column(Double); otp_tries = Column(Integer, nullable=False, server_default="0")
 class Placement(Base):
     __tablename__ = "placements"; recipient_id = Column(Integer, ForeignKey("recipients.id", ondelete="CASCADE"), primary_key=True, autoincrement=False)
     page = Column(Integer); x = Column(Double); y = Column(Double); w = Column(Double); h = Column(Double)
