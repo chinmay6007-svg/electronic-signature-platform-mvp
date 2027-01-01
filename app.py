@@ -1,0 +1,201 @@
+"""E-signature MVP core: accounts, PDF upload, signing, audit, certificate."""
+import base64, hashlib, hmac, io, json, os, secrets, sqlite3, time, uuid
+from pathlib import Path
+from flask import Flask, abort, flash, g, redirect, render_template, request, send_file, session
+from pypdf import PdfReader, PdfWriter
+from reportlab.lib.utils import ImageReader
+from reportlab.pdfgen import canvas
+from werkzeug.security import check_password_hash, generate_password_hash
+
+SCHEMA = """
+create table if not exists users(id integer primary key,email text unique not null,pw text not null,org_id int not null,role text not null check(role in('owner','viewer')));
+create table if not exists orgs(id integer primary key,name text not null);
+create table if not exists docs(id integer primary key,org_id int not null,title text,path text,sha text,mode text,status text default 'draft');
+create table if not exists recipients(id integer primary key,doc_id int not null,name text,email text,pos int,status text default 'pending',token text,expires real,sig blob,kind text,signed real);
+create table if not exists audit(id integer primary key,org_id int,doc_id int,actor text,event text,ts real,doc_sha text,prev text,hash text);
+"""
+sha = lambda b: hashlib.sha256(b).hexdigest()
+
+def create_app(data="instance", secret=None, dev=None):
+    app = Flask(__name__)
+    dev = os.getenv("DEV_MODE") == "1" if dev is None else dev
+    secret = secret or os.getenv("SECRET_KEY") or (secrets.token_hex(32) if dev else None)
+    if not secret: raise RuntimeError("Set SECRET_KEY (or DEV_MODE=1)")
+    app.config.update(SECRET_KEY=secret, MAX_CONTENT_LENGTH=5 * 1024 * 1024,
+        SESSION_COOKIE_SAMESITE="Lax", SESSION_COOKIE_SECURE=not dev)
+    root = Path(data).resolve(); root.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(root / "db.sqlite") as c: c.executescript(SCHEMA)
+
+    def q(sql, *a):
+        if "db" not in g:
+            g.db = sqlite3.connect(root / "db.sqlite", isolation_level=None)
+            g.db.row_factory = sqlite3.Row
+        return g.db.execute(sql, a)
+    @app.teardown_appcontext
+    def close(_):
+        if "db" in g: g.pop("db").close()
+
+    def mac(prev, *f):
+        return hmac.new(secret.encode(), json.dumps([prev, *f]).encode(), "sha256").hexdigest()
+    def log(doc, actor, event):
+        q("begin immediate")
+        last = q("select hash from audit where doc_id=? order by id desc", doc["id"]).fetchone()
+        prev, ts = last[0] if last else "", time.time()
+        f = (doc["org_id"], doc["id"], actor, event, ts, doc["sha"])
+        q("insert into audit(org_id,doc_id,actor,event,ts,doc_sha,prev,hash) values(?,?,?,?,?,?,?,?)", *f, prev, mac(prev, *f))
+        q("commit")
+    def intact(rows):
+        prev = ""
+        for r in rows:
+            f = [r[k] for k in ("org_id", "doc_id", "actor", "event", "ts", "doc_sha")]
+            if r["prev"] != prev or r["hash"] != mac(prev, *f): return False
+            prev = r["hash"]
+        return True
+
+    @app.before_request
+    def csrf():
+        session.setdefault("csrf", secrets.token_hex(16))
+        if request.method == "POST" and not hmac.compare_digest(request.form.get("csrf", "").encode(), session["csrf"].encode()):
+            abort(400)
+    def user(write=False):
+        u = q("select * from users where id=?", session.get("uid")).fetchone()
+        if not u or (write and u["role"] != "owner"): abort(403)
+        return u
+    def own(doc_id, write=False):
+        u = user(write)
+        d = q("select * from docs where id=? and org_id=?", doc_id, u["org_id"]).fetchone()
+        return (d, u) if d else abort(404)
+    def page(name, **kw): return render_template("page.html", view=name, **kw)
+
+    @app.route("/", methods=["GET", "POST"])
+    def home():
+        if request.method == "POST":
+            f = request.form; email = f["email"].strip().lower(); pw = f["password"]
+            u = q("select * from users where email=?", email).fetchone()
+            if f["action"] == "register":
+                if u or len(pw) < 10 or "@" not in email: flash("Use a new email and a password of 10+ characters.")
+                else:
+                    org = q("insert into orgs(name) values(?)", f.get("org") or email).lastrowid
+                    uid = q("insert into users(email,pw,org_id,role) values(?,?,?,'owner')", email, generate_password_hash(pw), org).lastrowid
+                    session.clear(); session["uid"] = uid
+            elif u and check_password_hash(u["pw"], pw): session.clear(); session["uid"] = u["id"]
+            else: flash("Invalid email or password.")
+            return redirect("/")
+        if not session.get("uid"): return page("login")
+        u = user()
+        return page("dash", u=u, docs=q("select * from docs where org_id=? order by id desc", u["org_id"]).fetchall(),
+                    stats=q("select status,count(*) n from docs where org_id=? group by status", u["org_id"]).fetchall())
+
+    @app.post("/logout")
+    def logout(): session.clear(); return redirect("/")
+
+    @app.post("/upload")
+    def upload():
+        u = user(True); raw = request.files["pdf"].read()
+        try:
+            r = PdfReader(io.BytesIO(raw)); assert raw.startswith(b"%PDF-") and not r.is_encrypted and len(r.pages)
+        except Exception: flash("Not a readable, unencrypted PDF."); return redirect("/")
+        path = root / f"{uuid.uuid4().hex}.pdf"; path.write_bytes(raw)
+        i = q("insert into docs(org_id,title,path,sha,mode) values(?,?,?,?,'sequential')", u["org_id"], request.form["title"][:100], str(path), sha(raw)).lastrowid
+        log(own(i)[0], u["email"], "document_uploaded"); return redirect(f"/doc/{i}")
+
+    def invite(d, r, actor):
+        t = secrets.token_urlsafe(32)
+        q("update recipients set token=?,expires=? where id=?", sha(t.encode()), time.time() + 86400 * 3, r["id"])
+        log(d, actor, f"link_issued:{r['email']}")
+        flash(f"Signing link for {r['email']} (share privately): {request.host_url}s/{t}")
+
+    @app.route("/doc/<int:i>", methods=["GET", "POST"])
+    def doc(i):
+        d, u = own(i, request.method == "POST")
+        if request.method == "POST":
+            rid = request.form.get("rid")
+            if rid:
+                r = q("select * from recipients where id=? and doc_id=? and status='pending'", rid, i).fetchone() or abort(404)
+                invite(d, r, u["email"])
+            elif d["status"] == "draft":
+                people = [[p.strip() for p in line.split(",", 1)] for line in request.form["people"].splitlines() if "," in line]
+                if not people: flash("Add one 'Name, email' per line."); return redirect(request.path)
+                mode = "parallel" if request.form.get("mode") == "parallel" else "sequential"
+                q("update docs set mode=?,status='pending' where id=?", mode, i)
+                for n, (name, email) in enumerate(people):
+                    q("insert into recipients(doc_id,name,email,pos) values(?,?,?,?)", i, name[:80], email.lower(), n)
+                log(d, u["email"], f"request_created:{mode}")
+                for r in q("select * from recipients where doc_id=? order by pos", i).fetchall()[: None if mode == "parallel" else 1]:
+                    invite(d, r, u["email"])
+            return redirect(request.path)
+        events = q("select * from audit where doc_id=? order by id", i).fetchall()
+        return page("doc", u=u, d=d, people=q("select * from recipients where doc_id=? order by pos", i).fetchall(), events=events, ok=intact(events))
+
+    def stamp(lines, sigs=()):
+        b = io.BytesIO(); c = canvas.Canvas(b); y = 800
+        for text in lines: c.drawString(40, y, text[:100]); y -= 18
+        for r in sigs:
+            if y < 120: c.showPage(); y = 800
+            c.drawString(40, y, f"{r['name']} <{r['email']}> ({r['kind']})"); y -= 60
+            if r["kind"] == "drawn": c.drawImage(ImageReader(io.BytesIO(r["sig"])), 40, y, 180, 50, mask="auto")
+            else: c.setFont("Times-Italic", 24); c.drawString(40, y + 15, r["sig"].decode()); c.setFont("Helvetica", 12)
+            y -= 25
+        c.save(); b.seek(0); return PdfReader(b)
+
+    def finish(d):
+        signed = q("select * from recipients where doc_id=? order by pos", d["id"]).fetchall()
+        raw = Path(d["path"]).read_bytes()
+        if sha(raw) != d["sha"]: abort(409)
+        w = PdfWriter(); w.append(PdfReader(io.BytesIO(raw))); w.append(stamp(["Signature page (not Aadhaar eSign)"], signed))
+        w.write(d["path"] + ".signed")
+        final = sha(Path(d["path"] + ".signed").read_bytes())
+        c = PdfWriter(); c.append(stamp(["Completion certificate", f"Document {d['id']}: {d['title']}", f"Workflow: {d['mode']}",
+            "Original SHA-256:", d["sha"], "Signed SHA-256:", final, f"Generated: {time.ctime()}"] +
+            [f"{r['email']} signed {time.ctime(r['signed'])}" for r in signed])); c.write(d["path"] + ".cert")
+        q("update docs set status='completed' where id=?", d["id"]); log(d, "system", "signing_completed")
+
+    @app.get("/file/<int:i>/<kind>")
+    def download(i, kind):
+        if session.get("rid"):
+            r = q("select * from recipients where id=?", session["rid"]).fetchone()
+            if not r or r["doc_id"] != i or kind != "original": abort(403)
+            d = q("select * from docs where id=?", i).fetchone(); who = r["email"]
+        else: d, u = own(i); who = u["email"]
+        ext = {"original": "", "signed": ".signed", "certificate": ".cert"}.get(kind)
+        if ext is None or not Path(d["path"] + ext).exists(): abort(404)
+        log(d, who, f"downloaded:{kind}")
+        return send_file(d["path"] + ext, as_attachment=True, download_name=f"{kind}-{i}.pdf")
+
+    @app.route("/s/<token>", methods=["GET", "POST"])
+    def magic(token):
+        r = q("select * from recipients where token=? and expires>? and status='pending'", sha(token.encode()), time.time()).fetchone() or abort(404)
+        if request.method == "GET": return page("confirm")
+        if not q("update recipients set token=null where id=? and token=?", r["id"], r["token"]).rowcount: abort(404)
+        session.clear(); session["rid"] = r["id"]; return redirect("/sign")
+
+    @app.route("/sign", methods=["GET", "POST"])
+    def sign():
+        r = q("select * from recipients where id=?", session.get("rid")).fetchone() or abort(403)
+        d = q("select * from docs where id=?", r["doc_id"]).fetchone()
+        if r["status"] != "pending" or d["status"] != "pending" or r["expires"] < time.time(): return page("done", status=r["status"])
+        if d["mode"] == "sequential" and q("select 1 from recipients where doc_id=? and pos<? and status!='signed'", d["id"], r["pos"]).fetchone(): abort(403)
+        if request.method == "GET": return page("sign", d=d, r=r)
+        f = request.form
+        if f.get("action") == "decline":
+            q("update recipients set status='declined' where id=?", r["id"]); q("update docs set status='declined' where id=?", d["id"])
+            log(d, r["email"], "declined"); return redirect("/sign")
+        kind, sig = f.get("kind"), None
+        try:
+            if kind == "typed":
+                sig = f["typed"].strip()[:60].encode("latin-1")
+            elif kind == "drawn" and f["drawn"].startswith("data:image/png;base64,") and len(f["drawn"]) < 400000:
+                sig = base64.b64decode(f["drawn"].split(",")[1]); ImageReader(io.BytesIO(sig)).getRGBData()
+        except Exception: sig = None
+        if not sig or not f.get("consent"): flash("Provide a valid signature (typed: Latin letters) and consent."); return redirect("/sign")
+        if q("update recipients set status='signed',sig=?,kind=?,signed=? where id=? and status='pending'", sig, kind, time.time(), r["id"]).rowcount:
+            log(d, r["email"], f"signed:{kind}")
+            nxt = q("select * from recipients where doc_id=? and status='pending' order by pos", d["id"]).fetchone()
+            if not nxt: finish(d)
+            elif d["mode"] == "sequential":
+                log(d, "system", f"next_signer:{nxt['email']}")  # owner issues the link
+        return redirect("/sign")
+    return app
+
+if __name__ == "__main__":
+    create_app().run(port=5000)

@@ -1,0 +1,38 @@
+import io, re
+from reportlab.pdfgen import canvas
+from app import create_app
+
+def pdf():
+    b = io.BytesIO(); c = canvas.Canvas(b); c.drawString(50, 700, "Agreement"); c.save(); return b.getvalue()
+def post(c, url, **data):
+    c.get("/")
+    with c.session_transaction() as s: data["csrf"] = s["csrf"]
+    return c.post(url, data=data, follow_redirects=True)
+def owner(app, email="o@x.com"):
+    c = app.test_client(); post(c, "/", action="register", email=email, password="long-password-1")
+    return c
+def links(r): return re.findall(r"/s/([\w-]+)", r.text)
+def start(tmp_path, mode):
+    app = create_app(tmp_path, "k", dev=True); o = owner(app)
+    post(o, "/upload", title="NDA", pdf=(io.BytesIO(pdf()), "a.pdf"))
+    return app, o, links(post(o, "/doc/1", people="A, a@x.com\nB, b@x.com", mode=mode))
+def sign(app, token):
+    c = app.test_client(); post(c, f"/s/{token}")
+    post(c, "/sign", kind="typed", typed="Signer", consent="1"); return c
+
+def test_sequential(tmp_path):
+    app, o, t = start(tmp_path, "sequential"); assert len(t) == 1
+    sign(app, t[0]); assert app.test_client().get(f"/s/{t[0]}").status_code == 404
+    sign(app, links(post(o, "/doc/1", rid="2"))[0])
+    assert o.get("/file/1/certificate").status_code == 200 and "Audit chain: intact" in o.get("/doc/1").text
+
+def test_parallel(tmp_path):
+    app, o, t = start(tmp_path, "parallel"); assert len(t) == 2
+    for token in reversed(t): sign(app, token)
+    assert o.get("/file/1/signed").data.startswith(b"%PDF")
+
+def test_isolation_and_bad_upload(tmp_path):
+    app, o, _ = start(tmp_path, "parallel"); other = owner(app, "z@x.com")
+    assert other.get("/doc/1").status_code == 404 and other.get("/file/1/original").status_code == 404
+    assert "Not a readable" in post(o, "/upload", title="bad", pdf=(io.BytesIO(b"hello"), "a.pdf")).text
+    assert o.post("/logout").status_code == 400
