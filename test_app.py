@@ -1,6 +1,12 @@
-import io, re
+import io, re, os
+from sqlalchemy import create_engine, text
 from reportlab.pdfgen import canvas
 from app import create_app
+
+
+def db_connection(tmp_path):
+    url = os.getenv("DATABASE_URL") or f"sqlite:///{tmp_path / 'db.sqlite'}"
+    return create_engine(url).connect()
 
 def pdf():
     b = io.BytesIO(); c = canvas.Canvas(b); c.drawString(50, 700, "Agreement"); c.save(); return b.getvalue()
@@ -178,11 +184,11 @@ def test_webhook_management(tmp_path):
     assert len(listing.get_json()["data"]) == 1
     assert "secret" not in listing.get_json()["data"][0]
 
-    db = sqlite3.connect(str(tmp_path / "db.sqlite"))
+    db = db_connection(tmp_path)
     encrypted = db.execute(
-        "SELECT secret_enc FROM webhook_endpoints WHERE id=?",
-        (endpoint_id,),
-    ).fetchone()[0]
+        text("SELECT secret_enc FROM webhook_endpoints WHERE id=:id"),
+        {"id": endpoint_id},
+    ).scalar_one()
     db.close()
     assert signing_secret.encode() not in encrypted
 
@@ -238,12 +244,11 @@ def test_webhook_upload_event_queued(tmp_path):
     assert uploaded.status_code == 201
     document_id = uploaded.get_json()["data"]["id"]
 
-    db = sqlite3.connect(str(tmp_path / "db.sqlite"))
-    db.row_factory = sqlite3.Row
+    db = db_connection(tmp_path)
     rows = db.execute(
-        "SELECT event,status,attempts,payload FROM webhook_deliveries WHERE endpoint_id=?",
-        (endpoint_id,),
-    ).fetchall()
+        text("SELECT event,status,attempts,payload FROM webhook_deliveries WHERE endpoint_id=:id"),
+        {"id": endpoint_id},
+    ).mappings().all()
     db.close()
 
     assert len(rows) == 1
@@ -290,17 +295,10 @@ def test_webhook_worker_rejects_private_ip(tmp_path, monkeypatch):
         count = app.extensions["process_webhook_deliveries"](10)
     assert count == 1
 
-    from sqlalchemy import text
-    with app.app_context():
-        db = app.extensions
-        engine = None
-
     # Verify the queued delivery was retried, not delivered.
-    import sqlite3
-    conn = sqlite3.connect(tmp_path / "db.sqlite")
+    conn = db_connection(tmp_path)
     row = conn.execute(
-        "select status, attempts, last_error, claimed_at "
-        "from webhook_deliveries"
+        text("select status, attempts, last_error, claimed_at from webhook_deliveries")
     ).fetchone()
     conn.close()
 
@@ -367,10 +365,9 @@ def test_webhook_worker_delivers_signed_event(tmp_path, monkeypatch):
     assert captured["headers"]["X-SignDesk-Signature"] == "v1=" + expected
     assert captured["headers"]["X-SignDesk-Event"] == "document.uploaded"
 
-    conn = sqlite3.connect(tmp_path / "db.sqlite")
+    conn = db_connection(tmp_path)
     row = conn.execute(
-        "SELECT status,attempts,response_code,claimed_at "
-        "FROM webhook_deliveries"
+        text("SELECT status,attempts,response_code,claimed_at FROM webhook_deliveries")
     ).fetchone()
     conn.close()
 
