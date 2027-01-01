@@ -1,5 +1,5 @@
 <!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>SignDesk</title>
-<style>body{font:16px system-ui;max-width:640px;margin:auto;padding:16px;background:#f6f7f9;color:#172033}section{background:#fff;border:1px solid #dde1e8;border-radius:10px;padding:16px;margin:12px 0;overflow-wrap:anywhere}input,textarea,select,button{font:inherit;padding:10px;margin:4px 0;max-width:100%;box-sizing:border-box}input:not([type=checkbox]),textarea{width:100%}button{background:#1f4fd8;color:#fff;border:0;border-radius:6px}canvas{border:1px dashed #889;touch-action:none;max-width:100%}.m{background:#fff4cc;padding:8px}</style>
+<link rel=stylesheet href=/static/app.css>
 <h2>SignDesk</h2>
 {% for m in get_flashed_messages() %}<p class=m>{{m}}</p>{% endfor %}
 {% set t %}<input type=hidden name=csrf value="{{session.csrf}}">{% endset %}
@@ -20,8 +20,5 @@
 {% elif view=='confirm' %}<section><form method=post>{{t}}<button>Open document</button></form></section>
 {% elif view=='done' %}<section>Your status: {{status}}. Nothing more to do here.</section>
 {% else %}<section><h3>{{d.title}}</h3><a href=/file/{{d.id}}/original>Download and review the PDF</a></section>
-<section><form method=post id=f>{{t}}<select name=kind><option>typed<option>drawn</select><input name=typed placeholder="Type your name" style="font-family:cursive"><canvas id=c width=300 height=100></canvas><input type=hidden name=drawn><button type=button id=x>Clear</button><label><p><input type=checkbox name=consent> I agree to sign this document electronically.</label><button>Sign</button> <button name=action value=decline>Decline</button></form></section>
-<script>let c=document.getElementById('c'),p=c.getContext('2d'),on=0,used=0,f=document.getElementById('f');
-let at=e=>{let b=c.getBoundingClientRect();return[(e.clientX-b.left)*c.width/b.width,(e.clientY-b.top)*c.height/b.height]};
-c.onpointerdown=e=>{on=1;p.beginPath();p.moveTo(...at(e))};c.onpointermove=e=>{if(on){p.lineTo(...at(e));p.stroke();used=1}};onpointerup=()=>on=0;
-document.getElementById('x').onclick=()=>{p.clearRect(0,0,300,100);used=0};f.onsubmit=()=>{f.drawn.value=used?c.toDataURL():''}</script>{% endif %}
+<section><form method=post id=f>{{t}}<select name=kind><option>typed<option>drawn</select><input name=typed placeholder="Type your name" class=sig><canvas id=c width=300 height=100></canvas><input type=hidden name=drawn><button type=button id=x>Clear</button><label><p><input type=checkbox name=consent> I agree to sign this document electronically.</label><button>Sign</button> <button name=action value=decline>Decline</button></form></section>
+<script src=/static/sign.js></script>{% endif %}

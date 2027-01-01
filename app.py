@@ -7,6 +7,8 @@ from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas
 from urllib.parse import urlsplit
 from werkzeug.middleware.proxy_fix import ProxyFix
+import redis
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from werkzeug.exceptions import HTTPException
 from werkzeug.security import check_password_hash, generate_password_hash
 
@@ -27,7 +29,7 @@ TEMPLATES = {
 FIELDS = ("recipient", "organization", "date", "title", "reference")
 sha = lambda b: hashlib.sha256(b).hexdigest()
 
-def create_app(data="instance", secret=None, dev=None):
+def create_app(data="instance", secret=None, dev=None, redis_client=None):
     app = Flask(__name__)
     dev = os.getenv("DEV_MODE") == "1" if dev is None else dev
     secret = secret or os.getenv("SECRET_KEY") or (secrets.token_hex(32) if dev else None)
@@ -41,11 +43,25 @@ def create_app(data="instance", secret=None, dev=None):
         app.config["TRUSTED_HOSTS"] = [urlsplit(base).hostname, "localhost", "127.0.0.1"]
     app.config["PERMANENT_SESSION_LIFETIME"] = 3600 * 8
     if os.getenv("TRUST_PROXY") == "1": app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)
+    key64 = os.getenv("DATA_KEY")
+    if not dev and not key64: raise RuntimeError("Production needs DATA_KEY (base64, 32 bytes)")
+    box = AESGCM(base64.b64decode(key64)) if key64 else None
+    def put(path, raw):
+        path = Path(path)
+        if box:
+            nonce = os.urandom(12); raw = b"ENC1" + nonce + box.encrypt(nonce, raw, path.name.encode())
+        path.write_bytes(raw)
+    def get(path):
+        path = Path(path); raw = path.read_bytes()
+        if not raw.startswith(b"ENC1"): return raw  # files stored before encryption was enabled
+        if not box: raise RuntimeError("DATA_KEY missing")
+        return box.decrypt(raw[4:16], raw[16:], path.name.encode())
+    if redis_client is None and os.getenv("REDIS_URL"): redis_client = redis.from_url(os.getenv("REDIS_URL"), socket_timeout=2)
     signing_lock = threading.Lock()  # valid for one process only
     @app.after_request
     def headers(r):
         r.headers.update({"X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer", "Cache-Control": "no-store",
-            "Content-Security-Policy": "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'"})
+            "Content-Security-Policy": "default-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"})
         if not dev: r.headers["Strict-Transport-Security"] = "max-age=31536000"
         return r
     root = Path(data).resolve(); root.mkdir(parents=True, exist_ok=True)
@@ -86,10 +102,17 @@ def create_app(data="instance", secret=None, dev=None):
     hits = {}
     @app.before_request
     def limit():
-        if request.path.startswith("/api/") or (request.path == "/" and request.method == "POST"):
-            key, now = request.remote_addr, time.time()
-            hits[key] = [t for t in hits.get(key, []) if now - t < 60] + [now]
-            if len(hits[key]) > 60: abort(429)
+        p, post = request.path, request.method == "POST"
+        group, cap = ("api", 60) if p.startswith("/api/") else ("login", 10) if p == "/" and post else ("link", 20) if p.startswith("/s/") else (None, 0)
+        if not group: return
+        key, now = f"rl:{group}:{request.remote_addr}", time.time()
+        if redis_client:
+            try:
+                k = f"{key}:{int(now // 60)}"; n = redis_client.incr(k); redis_client.expire(k, 120)
+            except redis.RedisError: abort(503)
+        else:
+            hits[key] = [t for t in hits.get(key, []) if now - t < 60] + [now]; n = len(hits[key])
+        if n > cap: abort(429)
     @app.errorhandler(HTTPException)
     def errors(e):
         return ({"error": e.description}, e.code) if request.path.startswith("/api/") else e
@@ -150,7 +173,7 @@ def create_app(data="instance", secret=None, dev=None):
         return save(u, request.form["title"], raw, "document_uploaded")
 
     def save(u, title, raw, event):
-        path = root / f"{uuid.uuid4().hex}.pdf"; path.write_bytes(raw)
+        path = root / f"{uuid.uuid4().hex}.pdf"; put(path, raw)
         i = q("insert into docs(org_id,title,path,sha,mode) values(?,?,?,?,'sequential')", u["org_id"], title[:100], str(path), sha(raw)).lastrowid
         log(own(i)[0], u["email"], event); return redirect(f"/doc/{i}")
 
@@ -233,7 +256,7 @@ def create_app(data="instance", secret=None, dev=None):
         try:
             r = PdfReader(io.BytesIO(raw)); assert title and raw.startswith(b"%PDF-") and not r.is_encrypted and len(r.pages)
         except Exception: abort(400, "title and a readable, unencrypted pdf are required")
-        path = root / f"{uuid.uuid4().hex}.pdf"; path.write_bytes(raw)
+        path = root / f"{uuid.uuid4().hex}.pdf"; put(path, raw)
         i = q("insert into docs(org_id,title,path,sha,mode) values(?,?,?,?,'sequential')", org, title, str(path), sha(raw)).lastrowid
         d = q("select * from docs where id=?", i).fetchone(); log(d, "api", "document_uploaded")
         return {"data": view(d)}, 201
@@ -267,7 +290,7 @@ def create_app(data="instance", secret=None, dev=None):
         q("select 1"); return {"status": "ok"}
 
     def form_fields(d):
-        found = (PdfReader(d["path"]).get_fields() or {}).items()
+        found = (PdfReader(io.BytesIO(get(d["path"]))).get_fields() or {}).items()
         return [(k, "text" if v.get("/FT") == "/Tx" else "checkbox") for k, v in found
                 if v.get("/FT") == "/Tx" or (v.get("/FT") == "/Btn" and not int(v.get("/Ff", 0)) & (32768 | 65536))]
 
@@ -275,7 +298,7 @@ def create_app(data="instance", secret=None, dev=None):
     def fill(i):
         d, u = own(i, True)
         if d["status"] != "draft": abort(409)
-        reader = PdfReader(d["path"]); states = reader.get_fields() or {}; values = {}
+        reader = PdfReader(io.BytesIO(get(d["path"]))); states = reader.get_fields() or {}; values = {}
         for name, kind in form_fields(d):
             v = request.form.get("f:" + name, "")
             if kind == "checkbox":
@@ -285,8 +308,8 @@ def create_app(data="instance", secret=None, dev=None):
         w = PdfWriter(clone_from=reader)
         for pg in w.pages:
             if "/Annots" in pg: w.update_page_form_field_values(pg, values, auto_regenerate=False)
-        path = root / f"{uuid.uuid4().hex}.pdf"; w.write(path)
-        q("update docs set path=?,sha=? where id=?", str(path), sha(path.read_bytes()), i)
+        path = root / f"{uuid.uuid4().hex}.pdf"; out = io.BytesIO(); w.write(out); put(path, out.getvalue())
+        q("update docs set path=?,sha=? where id=?", str(path), sha(out.getvalue()), i)
         log(own(i)[0], u["email"], "form_filled"); return redirect(f"/doc/{i}")
 
     @app.route("/doc/<int:i>", methods=["GET", "POST"])
@@ -336,7 +359,7 @@ def create_app(data="instance", secret=None, dev=None):
         d, u = own(i, True); f = request.form
         r = q("select * from recipients where id=? and doc_id=? and status='pending'", f.get("rid"), i).fetchone() or abort(404)
         if d["status"] not in OPEN: abort(409)
-        pages = PdfReader(d["path"]).pages
+        pages = PdfReader(io.BytesIO(get(d["path"]))).pages
         try:
             n = int(f["page"]); x, y, w, h = (float(f[k]) for k in "xywh"); assert 1 <= n <= len(pages)
             pg = pages[n - 1]; box = pg.mediabox
@@ -347,7 +370,7 @@ def create_app(data="instance", secret=None, dev=None):
 
     def finish(d):
         signed = q("select * from recipients where doc_id=? order by pos", d["id"]).fetchall()
-        raw = Path(d["path"]).read_bytes()
+        raw = get(d["path"])
         if sha(raw) != d["sha"]: abort(409)
         w = PdfWriter(clone_from=PdfReader(io.BytesIO(raw))); rest = []
         for r in signed:
@@ -355,11 +378,11 @@ def create_app(data="instance", secret=None, dev=None):
             if p: w.pages[p["page"] - 1].merge_page(overlay(w.pages[p["page"] - 1], r, p))
             else: rest.append(r)
         if rest: w.append(stamp(["Signature page (not Aadhaar eSign)"], rest))
-        w.write(d["path"] + ".signed")
-        final = sha(Path(d["path"] + ".signed").read_bytes())
+        out = io.BytesIO(); w.write(out); put(d["path"] + ".signed", out.getvalue())
+        final = sha(out.getvalue())
         c = PdfWriter(); c.append(stamp(["Completion certificate", f"Document {d['id']}: {d['title']}", f"Workflow: {d['mode']}",
             "Original SHA-256:", d["sha"], "Signed SHA-256:", final, f"Generated: {time.ctime()}"] +
-            [f"{r['email']} signed {time.ctime(r['signed'])}" for r in signed])); c.write(d["path"] + ".cert")
+            [f"{r['email']} signed {time.ctime(r['signed'])}" for r in signed])); out = io.BytesIO(); c.write(out); put(d["path"] + ".cert", out.getvalue())
         q("update docs set status='completed' where id=?", d["id"]); log(d, "system", "signing_completed")
 
     @app.get("/file/<int:i>/<kind>")
@@ -372,7 +395,7 @@ def create_app(data="instance", secret=None, dev=None):
         ext = {"original": "", "signed": ".signed", "certificate": ".cert"}.get(kind)
         if ext is None or not Path(d["path"] + ext).exists(): abort(404)
         log(d, who, f"downloaded:{kind}")
-        return send_file(d["path"] + ext, as_attachment=True, download_name=f"{kind}-{i}.pdf")
+        return send_file(io.BytesIO(get(d["path"] + ext)), mimetype="application/pdf", as_attachment=True, download_name=f"{kind}-{i}.pdf")
 
     @app.route("/s/<token>", methods=["GET", "POST"])
     def magic(token):

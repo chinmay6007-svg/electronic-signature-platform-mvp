@@ -19,3 +19,6 @@ Risks: single process only, per-process rate limit, no email verification, no ex
 | Production deployment | No |
 
 Deployment steps: DEPLOYMENT_GUIDE.md.
+
+## Update
+Added PDF encryption, strict CSP and Redis-backed limits. 14 tests passed, 0 failed. Docker, real Redis and CI not run. Earlier counts above are superseded.

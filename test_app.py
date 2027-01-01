@@ -119,8 +119,28 @@ def test_placement(tmp_path):
 def test_production_config(tmp_path, monkeypatch):
     import pytest
     with pytest.raises(RuntimeError): create_app(tmp_path, "short", dev=False)
-    monkeypatch.setenv("PUBLIC_BASE_URL", "https://sign.example.com")
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://sign.example.com"); monkeypatch.setenv("DATA_KEY", "A" * 43 + "=")
     c = create_app(tmp_path, "k" * 32, dev=False).test_client()
     assert c.get("/health", base_url="https://evil.test").status_code == 400
     r = c.get("/health", base_url="https://sign.example.com")
     assert r.status_code == 200 and r.headers["X-Frame-Options"] == "DENY"
+
+def test_encrypted_storage(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATA_KEY", "A" * 43 + "=")
+    app, o, t = start(tmp_path, "parallel")
+    for token in t: sign(app, token)
+    stored = list(tmp_path.glob("*.pdf*"))
+    assert len(stored) == 3 and all(f.read_bytes().startswith(b"ENC1") for f in stored)
+    assert all(o.get(f"/file/1/{k}").data.startswith(b"%PDF") for k in ("original", "signed", "certificate"))
+    original = next(f for f in stored if f.suffix == ".pdf"); raw = bytearray(original.read_bytes()); raw[-1] ^= 1; original.write_bytes(raw)
+    import pytest
+    from cryptography.exceptions import InvalidTag
+    app.testing = True
+    with pytest.raises(InvalidTag): o.get("/file/1/original")
+
+def test_shared_rate_limit(tmp_path):
+    import fakeredis
+    r = fakeredis.FakeStrictRedis()
+    a, b = (create_app(tmp_path, "k", dev=True, redis_client=r).test_client() for _ in range(2))
+    codes = [(a if i % 2 else b).get("/api/v1/documents").status_code for i in range(61)]
+    assert codes[-1] == 429

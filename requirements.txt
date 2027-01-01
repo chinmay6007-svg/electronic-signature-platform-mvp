@@ -4,3 +4,6 @@ reportlab
 pytest
 gunicorn
 pillow
+cryptography
+redis
+fakeredis

@@ -7,3 +7,6 @@ Backup: stop the app and copy `instance/` and the anchor file together. Restore 
 ## Docker Compose (SQLite, single container)
 Copy `.env.example` to `.env`, fill it, then `docker compose up -d --build`. Put an HTTPS reverse proxy in front, for example Caddy: `sign.example.com { reverse_proxy 127.0.0.1:8000 }`. Set TRUST_PROXY=1 only behind that proxy.
 PDFs and the database persist in the `data` volume. Backup: `docker compose stop`, `docker compose cp web:/app/instance ./backup`, `docker compose start`.
+
+## Environment variables
+SECRET_KEY, DATA_KEY (`python -c "import os,base64;print(base64.b64encode(os.urandom(32)).decode())"`), PUBLIC_BASE_URL, REDIS_URL (set by Compose), TRUST_PROXY, ADMIN_IDS, AUDIT_ANCHOR. DEV_MODE=1 is for local use only.
